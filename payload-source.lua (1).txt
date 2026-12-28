@@ -1,0 +1,3060 @@
+--[[
+	TheRichHUB  |  UI v1.6 (tab Info + Features + Misc + FPS HUD)
+	Jenis     : LocalScript / executor
+	Toggle    : tombol RightShift
+]]
+
+local __ok, __err = xpcall(function()
+-- ============================================================
+-- 1. SERVICES
+-- ============================================================
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local env = (type(getgenv) == "function" and getgenv()) or _G
+if type(env.__TheRichStop) == "function" then pcall(env.__TheRichStop) end
+
+-- ============================================================
+-- 2. CONFIG (ubah di sini)
+-- ============================================================
+local CONFIG = {
+	Name = "TheRichHUB",
+	Subtitle = "Premium Interface  •  v1.6",
+	ProfileName = nil, -- nil = pakai DisplayName pemain
+	ProfileSubtitle = "DARLING",
+	ProfileBio = "No bio yet. Set it in CONFIG.ProfileBio", -- bio akun (Roblox tidak mengizinkan script membaca bio asli)
+	ProfileFollowers = nil, -- opsional: isi angka manual (API followers tidak bisa dibaca dari client)
+	ProfileFollowing = nil, -- opsional: isi angka manual
+	ProfileImageId = "", -- isi "rbxassetid://ID" gambar karakter anime (milik/izin Anda)
+	BackgroundImageId = "", -- opsional: gambar langit 2D di belakang UI
+	ApplyEnvironment = true, -- buat Sky/Atmosphere/Clouds fallback bila belum ada
+	GlassFactor = 0.4, -- kepekatan kaca: makin KECIL makin pekat (0.4 = cukup pekat, 1 = transparan seperti dulu)
+	BackdropTransparency = 0.6, -- gelap latar belakang saat UI terbuka (makin kecil makin gelap)
+	BlurSize = 6, -- ukuran BlurEffect saat UI terbuka
+	ToggleKey = Enum.KeyCode.RightShift,
+	ReloadSource = "", -- opsional: URL raw script ini (untuk fitur Reload After Teleport di Misc). Kosong = fitur tidak aktif
+	Design = Vector2.new(960, 540), -- rasio 16:9
+	Stats = {
+		{ Icon = "", Label = "Bounty", Value = "30M" },
+		{ Icon = "", Label = "Level", Value = "2800" },
+		{ Icon = "", Label = "Time", Value = "2:54" },
+		{ Icon = "", Label = "Health", Value = "67%" },
+	},
+	Nav = {
+		{ Name = "INFO", Label = "Info", Sub = "Profile & server", Icon = "i" },
+		{ Name = "FEATURES", Label = "Features", Sub = "Auto farm & more", Icon = "F" },
+		{ Name = "Misc", Label = "Misc", Sub = "Utilities", Icon = "M" },
+	},
+}
+
+-- ============================================================
+-- 3. THEME & STATE
+-- ============================================================
+local function safeFont(weightName, fallback)
+	local ok, f = pcall(function()
+		return Font.new("rbxasset://fonts/families/Inter.json", Enum.FontWeight[weightName], Enum.FontStyle.Normal)
+	end)
+	if ok and f then return f end
+	return fallback
+end
+
+local THEME = {
+	Font = safeFont("Medium", Enum.Font.Gotham),
+	FontBold = safeFont("Bold", Enum.Font.GothamBold),
+	Text = Color3.fromRGB(242, 246, 255),
+	SubText = Color3.fromRGB(162, 176, 203),
+	Dark = Color3.fromRGB(7, 12, 26),
+	Mid = Color3.fromRGB(20, 34, 68),
+	NavIdle = Color3.fromRGB(34, 50, 92),
+	Off = Color3.fromRGB(78, 90, 116),
+	Accents = {
+		Biru = Color3.fromRGB(58, 150, 255),
+		Cyan = Color3.fromRGB(40, 210, 235),
+		Ungu = Color3.fromRGB(140, 110, 255),
+		Mawar = Color3.fromRGB(255, 95, 150),
+	},
+}
+
+local state = {
+	Accent = THEME.Accents.Biru,
+	Open = true,
+	UserScale = 1,
+	BlurEnabled = true,
+	CurrentPage = "INFO",
+}
+
+local connections = {}
+local function connect(signal, fn)
+	local c = signal:Connect(fn)
+	table.insert(connections, c)
+	return c
+end
+
+-- ============================================================
+-- 4. HELPER
+-- ============================================================
+local function create(class, props, children)
+	local inst = Instance.new(class)
+	local parent = props.Parent
+	props.Parent = nil
+	if type(props.TextSize) == "number" then
+		props.TextSize = math.floor(props.TextSize * 1.1 + 0.5) -- semua tulisan sedikit lebih besar
+	end
+	for k, v in props do
+		if k == "Font" and typeof(v) == "Font" then
+			pcall(function() inst.FontFace = v end)
+		else
+			pcall(function() inst[k] = v end)
+		end
+	end
+	for _, c in children or {} do
+		c.Parent = inst
+	end
+	inst.Parent = parent
+	return inst
+end
+
+local function tween(inst, time, props, style, dir)
+	local tw = TweenService:Create(inst, TweenInfo.new(time, style or Enum.EasingStyle.Quint, dir or Enum.EasingDirection.Out), props)
+	tw:Play()
+	return tw
+end
+
+local accentListeners = {}
+local function onAccent(fn)
+	table.insert(accentListeners, fn)
+	fn(state.Accent)
+end
+local function setAccent(color)
+	state.Accent = color
+	for _, fn in accentListeners do
+		fn(color)
+	end
+end
+
+local function label(parent, text, size, props)
+	local p = {
+		BackgroundTransparency = 1,
+		Text = text,
+		TextSize = size,
+		Font = THEME.Font,
+		TextColor3 = THEME.Text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = parent,
+	}
+	for k, v in props or {} do
+		p[k] = v
+	end
+	return create("TextLabel", p)
+end
+
+-- Efek kaca: permukaan gelap, sudut bulat, border tipis, gradient halus
+local function glass(frame, transparency, radius, strokeTransparency)
+	frame.BackgroundColor3 = Color3.new(1, 1, 1)
+	frame.BackgroundTransparency = math.clamp((transparency or 0.5) * CONFIG.GlassFactor, 0, 1)
+	create("UICorner", { CornerRadius = UDim.new(0, radius or 14), Parent = frame })
+	create("UIStroke", {
+		Color = Color3.new(1, 1, 1),
+		Transparency = math.clamp((strokeTransparency or 0.82) + 0.06, 0.55, 0.95),
+		Thickness = 1,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		Parent = frame,
+	})
+	create("UIGradient", { Color = ColorSequence.new(THEME.Mid, THEME.Dark), Rotation = 90, Parent = frame })
+	return frame
+end
+
+local function addPress(btn)
+	local s = create("UIScale", { Scale = 1, Parent = btn })
+	connect(btn.MouseButton1Down, function() tween(s, 0.1, { Scale = 0.96 }) end)
+	connect(btn.MouseButton1Up, function() tween(s, 0.2, { Scale = 1 }, Enum.EasingStyle.Back) end)
+	connect(btn.MouseLeave, function() tween(s, 0.2, { Scale = 1 }) end)
+end
+
+
+-- ============================================================
+-- 5. ENVIRONMENT (langit, awan, blur)
+-- ============================================================
+local blur = create("BlurEffect", { Name = "TheRichHUB_Blur", Size = 0, Parent = Lighting })
+
+local function setupEnvironment()
+	if not CONFIG.ApplyEnvironment then return end
+	task.wait(3) -- beri waktu BackgroundLoader (server) memasang asset
+	if not Lighting:FindFirstChildOfClass("Sky") then
+		create("Sky", { Name = "TheRichHUB_Sky", Parent = Lighting })
+	end
+	if not Lighting:FindFirstChildOfClass("Atmosphere") then
+		create("Atmosphere", {
+			Density = 0.3, Offset = 0.25,
+			Color = Color3.fromRGB(190, 215, 255), Decay = Color3.fromRGB(120, 160, 230),
+			Glare = 0.2, Haze = 1.2, Parent = Lighting,
+		})
+	end
+	Lighting.ClockTime = 14
+	Lighting.Brightness = 2.4
+	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	if terrain and not terrain:FindFirstChildOfClass("Clouds") then
+		create("Clouds", { Cover = 0.55, Density = 0.6, Color = Color3.new(1, 1, 1), Parent = terrain })
+	end
+end
+task.spawn(setupEnvironment)
+
+-- ============================================================
+-- 6. ROOT GUI
+-- ============================================================
+local old = playerGui:FindFirstChild(CONFIG.Name)
+if old then old:Destroy() end
+
+local function pickParent()
+	if type(gethui) == "function" then
+		local ok, h = pcall(gethui)
+		if ok and typeof(h) == "Instance" then return h end
+	end
+	return playerGui
+end
+
+local gui = create("ScreenGui", {
+	Name = CONFIG.Name, ResetOnSpawn = false, IgnoreGuiInset = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 100,
+})
+if type(syn) == "table" and type(syn.protect_gui) == "function" then pcall(syn.protect_gui, gui) end
+pcall(function() gui.Parent = pickParent() end)
+if gui.Parent == nil then gui.Parent = playerGui end
+
+-- Backdrop lembut (vignette biru) + gambar langit opsional
+local backdrop = create("Frame", {
+	Name = "Backdrop", Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = CONFIG.BackdropTransparency, BorderSizePixel = 0, Parent = gui,
+}, {
+	create("UIGradient", {
+		Color = ColorSequence.new(Color3.fromRGB(90, 160, 255), Color3.fromRGB(10, 25, 60)),
+		Rotation = 90, Parent = nil,
+	}),
+})
+backdrop:FindFirstChildOfClass("UIGradient").Parent = backdrop
+if CONFIG.BackgroundImageId ~= "" then
+	create("ImageLabel", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Image = CONFIG.BackgroundImageId,
+		ScaleType = Enum.ScaleType.Crop, ImageTransparency = 0.2, ZIndex = 0, Parent = backdrop,
+	})
+end
+
+local IS_TOUCH = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+local restPos = UDim2.new(0.5, 0, 0.5, IS_TOUCH and 24 or 0)
+local main = create("Frame", {
+	Name = "Main", AnchorPoint = Vector2.new(0.5, 0.5), Position = restPos,
+	Size = UDim2.fromOffset(CONFIG.Design.X, CONFIG.Design.Y), BackgroundTransparency = 1, Parent = gui,
+})
+create("UICorner", { CornerRadius = UDim.new(0, 22), Parent = main })
+-- Latar kaca dipisah dari CanvasGroup: UIGradient pada CanvasGroup akan ikut menggelapkan teks & isinya
+local glassBG = create("Frame", { Name = "GlassBG", Size = UDim2.fromScale(1, 1), ZIndex = 0, Parent = main })
+glass(glassBG, 0.45, 22, 0.75)
+glassBG.ClipsDescendants = true
+do -- lingkaran cahaya dekoratif
+	local decA = create("Frame", {
+		Size = UDim2.fromOffset(460, 460), Position = UDim2.new(1, -290, 0, -250), BackgroundColor3 = state.Accent,
+		BackgroundTransparency = 0.84, BorderSizePixel = 0, Parent = glassBG,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	create("Frame", {
+		Size = UDim2.fromOffset(400, 400), Position = UDim2.new(0, -200, 1, -180), BackgroundColor3 = Color3.fromRGB(150, 110, 255),
+		BackgroundTransparency = 0.88, BorderSizePixel = 0, Parent = glassBG,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	create("Frame", {
+		Size = UDim2.fromOffset(220, 220), Position = UDim2.new(0.5, 40, 1, -110), BackgroundColor3 = Color3.fromRGB(255, 100, 170),
+		BackgroundTransparency = 0.93, BorderSizePixel = 0, Parent = glassBG,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	onAccent(function(c) decA.BackgroundColor3 = c end)
+end
+do -- garis cahaya aksen berputar di tepi jendela
+	local glow = create("UIStroke", {
+		Color = Color3.new(1, 1, 1), Thickness = 2, Transparency = 0.15,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = glassBG,
+	})
+	local grad = create("UIGradient", { Parent = glow })
+	onAccent(function(c)
+		grad.Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, c),
+			ColorSequenceKeypoint.new(0.35, Color3.fromRGB(150, 110, 255)),
+			ColorSequenceKeypoint.new(0.65, Color3.fromRGB(255, 100, 170)),
+			ColorSequenceKeypoint.new(1, c),
+		})
+	end)
+	TweenService:Create(grad, TweenInfo.new(7, Enum.EasingStyle.Linear, Enum.EasingDirection.Out, -1), { Rotation = 360 }):Play()
+end
+local mainScale = create("UIScale", { Parent = main })
+create("UIAspectRatioConstraint", { AspectRatio = 16 / 9, Parent = main })
+
+local function fitScale()
+	local vp = gui.AbsoluteSize
+	if vp.X < 50 or vp.Y < 50 then
+		local cam = Workspace.CurrentCamera
+		if cam then vp = cam.ViewportSize end
+	end
+	if vp.X < 50 or vp.Y < 50 then vp = Vector2.new(1280, 720) end
+	local fit = math.min(vp.X * 0.92 / CONFIG.Design.X, vp.Y * (IS_TOUCH and 0.78 or 0.88) / CONFIG.Design.Y)
+	return math.clamp(fit, 0.3, 1.35) * state.UserScale
+end
+local function updateScale()
+	mainScale.Scale = fitScale()
+end
+connect(gui:GetPropertyChangedSignal("AbsoluteSize"), updateScale)
+updateScale()
+
+-- ============================================================
+-- 7. HEADER
+-- ============================================================
+local failedTabs = {}
+local function safeBuild(name, fn)
+	local ok, err = pcall(fn)
+	if not ok then
+		table.insert(failedTabs, name)
+		warn("[TheRichHUB] " .. name .. " failed to load: " .. tostring(err))
+	end
+end
+
+local function buildHeader()
+	local header = create("Frame", { Name = "Header", Size = UDim2.new(1, 0, 0, 56), BackgroundTransparency = 1, Parent = main })
+	create("Frame", {
+		Size = UDim2.new(1, -32, 0, 1), Position = UDim2.new(0, 16, 1, 0),
+		BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.88, BorderSizePixel = 0, Parent = header,
+	})
+
+	-- garis aksen gradasi di bawah header
+	local accentLine = create("Frame", {
+		Size = UDim2.new(1, -32, 0, 2), Position = UDim2.new(0, 16, 1, -1),
+		BackgroundColor3 = state.Accent, BorderSizePixel = 0, Parent = header,
+	}, {
+		create("UIGradient", {
+			Transparency = NumberSequence.new({ NumberSequenceKeypoint.new(0, 0), NumberSequenceKeypoint.new(1, 1) }),
+		}),
+	})
+	onAccent(function(c) accentLine.BackgroundColor3 = c end)
+
+	-- chip LIVE + jam
+	local chip = create("Frame", {
+		Size = UDim2.fromOffset(150, 28), Position = UDim2.new(1, -250, 0, 14),
+		BackgroundColor3 = THEME.Dark, BackgroundTransparency = 0.2, Parent = header,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(1, 0) }),
+		create("UIStroke", { Color = Color3.new(1, 1, 1), Transparency = 0.8, Thickness = 1 }),
+	})
+	local dot = create("Frame", {
+		Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(12, 10),
+		BackgroundColor3 = Color3.fromRGB(80, 230, 130), BorderSizePixel = 0, Parent = chip,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local clock = label(chip, "LIVE", 12, {
+		Position = UDim2.fromOffset(28, 0), Size = UDim2.new(1, -34, 1, 0), Font = THEME.FontBold,
+	})
+	task.spawn(function()
+		local on = true
+		while gui.Parent do
+			clock.Text = "LIVE  " .. os.date("%H:%M:%S")
+			tween(dot, 0.5, { BackgroundTransparency = on and 0.65 or 0 })
+			on = not on
+			task.wait(1)
+		end
+	end)
+
+	local logo = create("Frame", { Size = UDim2.fromOffset(36, 36), Position = UDim2.fromOffset(20, 10), BackgroundColor3 = state.Accent, Parent = header }, {
+		create("UICorner", { CornerRadius = UDim.new(0, 10) }),
+		create("UIGradient", { Color = ColorSequence.new(Color3.new(1, 1, 1), Color3.fromRGB(150, 150, 150)), Rotation = 90, Transparency = NumberSequence.new(0.55, 0) }),
+	})
+	label(logo, "R", 22, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = THEME.FontBold })
+	local logoGlow = create("UIStroke", { Color = state.Accent, Thickness = 2, Transparency = 0.35, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = logo })
+	onAccent(function(c) logo.BackgroundColor3 = c; logoGlow.Color = c end)
+
+	local titleLbl = label(header, CONFIG.Name, 21, { Position = UDim2.fromOffset(66, 4), Size = UDim2.fromOffset(300, 28), Font = THEME.FontBold })
+	local titleGrad = create("UIGradient", { Parent = titleLbl })
+	onAccent(function(c) titleGrad.Color = ColorSequence.new(Color3.new(1, 1, 1), c:Lerp(Color3.new(1, 1, 1), 0.35)) end)
+	label(header, CONFIG.Subtitle, 12, { Position = UDim2.fromOffset(66, 32), Size = UDim2.fromOffset(400, 18), TextColor3 = THEME.SubText })
+
+	local function winButton(text, xOffset, hoverColor)
+		local b = create("TextButton", {
+			Text = text, TextSize = 20, Font = THEME.FontBold, TextColor3 = THEME.Text, AutoButtonColor = false,
+			Size = UDim2.fromOffset(32, 32), Position = UDim2.new(1, xOffset, 0, 12),
+			BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.7, Parent = header,
+		}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+		connect(b.MouseEnter, function() tween(b, 0.2, { BackgroundColor3 = hoverColor, BackgroundTransparency = 0.2 }) end)
+		connect(b.MouseLeave, function() tween(b, 0.2, { BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.7 }) end)
+		addPress(b)
+		return b
+	end
+	local minimizeBtn = winButton("−", -78, Color3.fromRGB(255, 190, 60))
+	local closeBtn = winButton("×", -40, Color3.fromRGB(255, 80, 90))
+	return header, minimizeBtn, closeBtn
+end
+local okHeader, header, minimizeBtn, closeBtn = pcall(buildHeader)
+if not okHeader then
+	warn("[TheRichHUB] Header failed to load: " .. tostring(header))
+	header = create("Frame", { Name = "Header", Size = UDim2.new(1, 0, 0, 56), BackgroundTransparency = 1, Parent = main })
+	minimizeBtn = create("TextButton", { Text = "-", Size = UDim2.fromOffset(32, 32), Position = UDim2.new(1, -78, 0, 12), Parent = header })
+	closeBtn = create("TextButton", { Text = "x", Size = UDim2.fromOffset(32, 32), Position = UDim2.new(1, -40, 0, 12), Parent = header })
+end
+
+-- Drag (mouse & touch)
+do
+	local dragging, startInput, startPos
+	connect(header.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, startInput, startPos = true, input.Position, main.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					restPos = main.Position
+				end
+			end)
+		end
+	end)
+	connect(UserInputService.InputChanged, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - startInput
+			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+end
+
+-- ============================================================
+-- 8. KOMPONEN UI (toggle, stepper, tombol aksi)
+-- ============================================================
+local function row(parent, height)
+	local r = create("TextButton", {
+		Text = "", AutoButtonColor = false, Size = UDim2.new(1, -10, 0, height or 62), Parent = parent,
+	})
+	glass(r, 0.55, 14, 0.85)
+	local base = r.BackgroundTransparency
+	local strip = create("Frame", {
+		Size = UDim2.fromOffset(3, 28), Position = UDim2.new(0, 6, 0.5, -14), BackgroundColor3 = state.Accent,
+		BackgroundTransparency = 0.3, BorderSizePixel = 0, Parent = r,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	onAccent(function(c) strip.BackgroundColor3 = c end)
+	connect(r.MouseEnter, function() tween(r, 0.15, { BackgroundTransparency = math.max(0, base - 0.12) }) end)
+	connect(r.MouseLeave, function() tween(r, 0.2, { BackgroundTransparency = base }) end)
+	return r
+end
+
+local function rowTexts(r, title, desc)
+	label(r, title, 15, { Position = UDim2.fromOffset(18, 8), Size = UDim2.new(1, -150, 0, 24), Font = THEME.FontBold, TextTruncate = Enum.TextTruncate.AtEnd })
+	label(r, desc or "", 13, { Position = UDim2.fromOffset(18, 33), Size = UDim2.new(1, -150, 0, 20), TextColor3 = THEME.SubText, TextTruncate = Enum.TextTruncate.AtEnd })
+end
+
+local function createToggle(parent, title, desc, default, callback)
+	local r = row(parent)
+	rowTexts(r, title, desc)
+	local sw = create("Frame", {
+		Size = UDim2.fromOffset(50, 28), Position = UDim2.new(1, -66, 0.5, -14), BackgroundColor3 = THEME.Off, Parent = r,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local knob = create("Frame", {
+		Size = UDim2.fromOffset(22, 22), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = Color3.new(1, 1, 1), Parent = sw,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local swGlow = create("UIStroke", { Color = state.Accent, Thickness = 2.5, Transparency = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = sw })
+
+	local value = default
+	local function paint(animate)
+		local t = animate and 0.25 or 0
+		tween(sw, t, { BackgroundColor3 = value and state.Accent or THEME.Off })
+		tween(swGlow, t, { Color = state.Accent, Transparency = value and 0.55 or 1 })
+		tween(knob, t, { Position = value and UDim2.fromOffset(25, 3) or UDim2.fromOffset(3, 3) }, Enum.EasingStyle.Back)
+	end
+	onAccent(function() paint(false) end)
+	connect(r.MouseButton1Click, function()
+		value = not value
+		paint(true)
+		if callback then task.spawn(callback, value) end
+	end)
+	addPress(r)
+	return r
+end
+
+local function createStepper(parent, title, desc, initial, min, max, step, format, callback)
+	local r = row(parent)
+	rowTexts(r, title, desc)
+	local value = initial
+	local function stepBtn(text, x)
+		local b = create("TextButton", {
+			Text = text, TextSize = 18, Font = THEME.FontBold, TextColor3 = THEME.Text, AutoButtonColor = false,
+			Size = UDim2.fromOffset(30, 30), Position = UDim2.new(1, x, 0.5, -15),
+			BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.82, Parent = r,
+		}, { create("UICorner", { CornerRadius = UDim.new(0, 9) }) })
+		addPress(b)
+		return b
+	end
+	local minus, plus = stepBtn("–", -138), stepBtn("+", -16)
+	local valueLabel = label(r, format(value), 14, {
+		Size = UDim2.fromOffset(70, 30), Position = UDim2.new(1, -106, 0.5, -15),
+		TextXAlignment = Enum.TextXAlignment.Center, Font = THEME.FontBold,
+	})
+	local function change(delta)
+		value = math.clamp(math.round((value + delta) * 100) / 100, min, max)
+		valueLabel.Text = format(value)
+		callback(value)
+	end
+	connect(minus.MouseButton1Click, function() change(-step) end)
+	connect(plus.MouseButton1Click, function() change(step) end)
+	return r
+end
+
+local function createAction(parent, title, desc, buttonText, callback)
+	local r = row(parent)
+	rowTexts(r, title, desc)
+	local b = create("TextButton", {
+		Text = buttonText, TextSize = 13, Font = THEME.FontBold, TextColor3 = Color3.new(1, 1, 1), AutoButtonColor = false,
+		Size = UDim2.fromOffset(100, 32), Position = UDim2.new(1, -116, 0.5, -16), BackgroundColor3 = state.Accent, Parent = r,
+	}, { create("UICorner", { CornerRadius = UDim.new(0, 10) }) })
+	onAccent(function(c) b.BackgroundColor3 = c end)
+	addPress(b)
+	connect(b.MouseButton1Click, function() task.spawn(callback, b) end)
+	return b
+end
+
+-- ============================================================
+-- 9. HALAMAN
+-- ============================================================
+local content = create("Frame", {
+	Name = "Content", Position = UDim2.fromOffset(222, 72), Size = UDim2.fromOffset(722, 452),
+	BackgroundTransparency = 1, ClipsDescendants = true, Parent = main,
+})
+
+local pages, pageOrder = {}, {}
+
+local function newPage(name)
+	local p = create("Frame", { Name = name, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Visible = false, Parent = content })
+	pages[name] = p
+	table.insert(pageOrder, name)
+	return p
+end
+
+local function newSettingsPage(name, title, desc)
+	local p = newPage(name)
+	local sf = create("ScrollingFrame", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 3, ScrollBarImageColor3 = THEME.SubText,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Parent = p,
+	}, {
+		create("UIListLayout", { Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }),
+		create("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 8) }),
+	})
+	local pageTitle = label(sf, title, 22, { Size = UDim2.new(1, 0, 0, 34), Font = THEME.FontBold, LayoutOrder = -2, AutoLocalize = false })
+	local pageGrad = create("UIGradient", { Parent = pageTitle })
+	onAccent(function(c) pageGrad.Color = ColorSequence.new(Color3.new(1, 1, 1), c:Lerp(Color3.new(1, 1, 1), 0.3)) end)
+	label(sf, desc, 14, { Size = UDim2.new(1, 0, 0, 24), TextColor3 = THEME.SubText, LayoutOrder = -1 })
+	return sf
+end
+
+-- ---------- HOME (gaya "Player Hub": kartu profil + info akun + detail game) ----------
+local HARI = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" }
+local BULAN = { "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December" }
+
+-- HTTP lewat fungsi request milik executor (di Studio/LocalScript biasa akan nil -> fallback)
+local function httpGet(url)
+	local req = (syn and syn.request) or (http and http.request) or http_request or request
+	if not req then return nil end
+	local ok, res = pcall(req, { Url = url, Method = "GET" })
+	if ok and res and res.Body and (res.StatusCode == nil or res.StatusCode == 200) then
+		local ok2, data = pcall(function() return game:GetService("HttpService"):JSONDecode(res.Body) end)
+		if ok2 then return data end
+	end
+	return nil
+end
+
+local function diffYMD(a, b) -- a = lebih awal, b = lebih akhir (tabel os.date)
+	local y, m, d = b.year - a.year, b.month - a.month, b.day - a.day
+	if d < 0 then
+		m -= 1
+		local pm, py = b.month - 1, b.year
+		if pm < 1 then pm = 12; py -= 1 end
+		d += os.date("!*t", os.time({ year = py, month = pm + 1, day = 0, hour = 12 })).day
+	end
+	if m < 0 then m += 12; y -= 1 end
+	return y, m, d
+end
+
+local function fmtDur(s)
+	s = math.max(0, math.floor(s))
+	local h, m, sec = s // 3600, (s % 3600) // 60, s % 60
+	if h > 0 then return ("%dh %dm %ds"):format(h, m, sec) end
+	return ("%dm %ds"):format(m, sec)
+end
+
+local function buildHome()
+	local p = newPage("INFO")
+	local MarketplaceService = game:GetService("MarketplaceService")
+	local LocalizationService = game:GetService("LocalizationService")
+	local startClock = os.clock()
+
+	local GREEN = Color3.fromRGB(90, 230, 140)
+	local ACCENT = state.Accent
+	local PURPLE = Color3.fromRGB(150, 120, 255)
+	local YELLOW = Color3.fromRGB(255, 205, 70)
+	local COL_W = 351 -- lebar tiap kolom (2 kolom + jarak 12 = 714)
+
+	local function panel(parent, size, pos, stroke, radius, strokeT)
+		local tinted = stroke ~= nil and stroke ~= Color3.new(1, 1, 1)
+		return create("Frame", {
+			Size = size, Position = pos or UDim2.new(), BackgroundColor3 = THEME.Dark, BackgroundTransparency = 0.3,
+			BorderSizePixel = 0, Parent = parent,
+		}, {
+			create("UICorner", { CornerRadius = UDim.new(0, radius or 14) }),
+			create("UIStroke", { Color = stroke or Color3.new(1, 1, 1), Thickness = 1, Transparency = tinted and 0.62 or 0.9, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }),
+		})
+	end
+
+	local function centered(parent, text, size, props)
+		local q = { TextXAlignment = Enum.TextXAlignment.Center, Font = THEME.FontBold }
+		for k, v in props or {} do q[k] = v end
+		return label(parent, text, size, q)
+	end
+
+	-- ============ SATU HALAMAN SCROLL (profil + info jadi satu) ============
+	local list = create("ScrollingFrame", {
+		Position = UDim2.new(), Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0,
+		ScrollBarThickness = 3, ScrollBarImageColor3 = ACCENT, AutomaticCanvasSize = Enum.AutomaticSize.Y, CanvasSize = UDim2.new(), Parent = p,
+	}, {
+		create("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }),
+		create("UIPadding", { PaddingRight = UDim.new(0, 8), PaddingBottom = UDim.new(0, 6) }),
+	})
+	local order = 0
+	local function nextOrder() order += 1; return order end
+
+	local cols = create("Frame", {
+		Name = "Columns", Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1,
+		LayoutOrder = nextOrder(), Parent = list,
+	}, {
+		create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 12), SortOrder = Enum.SortOrder.LayoutOrder }),
+	})
+	local function column(order)
+		return create("Frame", {
+			Name = "Col" .. order, LayoutOrder = order, Size = UDim2.fromOffset(COL_W, 0), AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1, Parent = cols,
+		}, { create("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }) })
+	end
+	local left, right = column(1), column(2)
+	local cur = left -- kolom tujuan untuk header()/row()/dst
+
+	-- ============ KARTU PROFIL (di atas) ============
+	local card = create("Frame", { Name = "Profile", Size = UDim2.fromOffset(COL_W, 442), LayoutOrder = nextOrder(), Parent = left })
+	glass(card, 0.5, 20, 0.45)
+	card:FindFirstChildOfClass("UIStroke").Color = ACCENT
+
+	create("Frame", { -- banner gradient ungu -> biru
+		Position = UDim2.fromOffset(8, 8), Size = UDim2.new(1, -16, 0, 84), BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0, Parent = card,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(0, 14) }),
+		create("UIGradient", { Color = ColorSequence.new(Color3.fromRGB(150, 100, 235), Color3.fromRGB(50, 100, 210)), Rotation = 20 }),
+	})
+
+	local premium = panel(card, UDim2.fromOffset(108, 24), UDim2.new(1, -124, 0, 16), YELLOW, 12, 0)
+	centered(premium, "PREMIUM", 11, { Size = UDim2.fromScale(1, 1), TextColor3 = YELLOW })
+
+	local ring = create("Frame", {
+		Size = UDim2.fromOffset(84, 84), Position = UDim2.fromOffset(16, 50), BackgroundTransparency = 1, Parent = card,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local ringStroke = create("UIStroke", { Thickness = 3.5, Color = Color3.new(1, 1, 1), Parent = ring })
+	create("UIGradient", {
+		Color = ColorSequence.new({
+			ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 110, 150)), ColorSequenceKeypoint.new(0.33, Color3.fromRGB(255, 205, 70)),
+			ColorSequenceKeypoint.new(0.66, Color3.fromRGB(90, 230, 200)), ColorSequenceKeypoint.new(1, Color3.fromRGB(150, 120, 255)),
+		}),
+		Rotation = 45, Parent = ringStroke,
+	})
+	local avatar = create("ImageLabel", {
+		Size = UDim2.new(1, -10, 1, -10), Position = UDim2.fromOffset(5, 5), BackgroundColor3 = THEME.Dark, Parent = ring,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	task.spawn(function()
+		local ok, img = pcall(function()
+			return Players:GetUserThumbnailAsync(player.UserId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size150x150)
+		end)
+		if ok then avatar.Image = img end
+	end)
+	create("Frame", { -- titik status online
+		Size = UDim2.fromOffset(16, 16), Position = UDim2.new(1, -18, 1, -18), BackgroundColor3 = GREEN, Parent = ring,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(1, 0) }),
+		create("UIStroke", { Color = THEME.Dark, Thickness = 2 }),
+	})
+
+	label(card, CONFIG.ProfileName or player.DisplayName, 18, {
+		Position = UDim2.fromOffset(112, 96), Size = UDim2.new(1, -122, 0, 22), Font = THEME.FontBold, TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+	label(card, "@" .. player.Name, 12, { Position = UDim2.fromOffset(112, 118), Size = UDim2.new(1, -122, 0, 16), TextColor3 = ACCENT, Font = THEME.FontBold })
+
+	local idPill = panel(card, UDim2.fromOffset(150, 24), UDim2.fromOffset(112, 140), Color3.new(1, 1, 1), 12, 0.4)
+	local idBtn = create("TextButton", {
+		Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "ID  " .. player.UserId, TextSize = 12,
+		Font = THEME.FontBold, TextColor3 = THEME.Text, AutoButtonColor = false, Parent = idPill,
+	})
+
+	-- chip: hari bergabung, umur, ultah
+	local function chip(x, w)
+		local c = panel(card, UDim2.fromOffset(w, 24), UDim2.fromOffset(x, 178), Color3.fromRGB(120, 230, 200), 12, 0.35)
+		return centered(c, "...", 12, { Size = UDim2.fromScale(1, 1) })
+	end
+	local chipDay, chipAge = chip(16, 154), chip(181, 154)
+
+	-- 3 kartu angka: teman / pengikut / mengikuti
+	local function statCard(x, color, title)
+		local c = panel(card, UDim2.fromOffset(99, 62), UDim2.fromOffset(x, 214), color, 14, 0.1)
+		local v = centered(c, "-", 22, { Position = UDim2.fromOffset(0, 8), Size = UDim2.new(1, 0, 0, 28), TextColor3 = color })
+		centered(c, title, 11, { Position = UDim2.fromOffset(0, 40), Size = UDim2.new(1, 0, 0, 14), TextColor3 = THEME.SubText })
+		return v
+	end
+	local friendsVal = statCard(16, GREEN, "FRIENDS")
+	local followersVal = statCard(126, ACCENT, "FOLLOWERS")
+	local followingVal = statCard(236, PURPLE, "FOLLOWING")
+
+	-- jam & sesi
+	local clockCard = panel(card, UDim2.fromOffset(319, 64), UDim2.fromOffset(16, 288), ACCENT, 14, 0.3)
+	local clockLbl = label(clockCard, "--:--:--", 24, { Position = UDim2.fromOffset(14, 6), Size = UDim2.new(0.6, 0, 0, 30), Font = THEME.FontBold })
+	local sessLbl = label(clockCard, "Session 0m 0s", 11, {
+		Position = UDim2.new(0.5, 0, 0, 12), Size = UDim2.new(0.5, -12, 0, 18), TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = GREEN, Font = THEME.FontBold,
+	})
+	local dateLbl = label(clockCard, "-", 12, { Position = UDim2.fromOffset(14, 38), Size = UDim2.new(1, -28, 0, 18), TextColor3 = THEME.SubText })
+
+	-- ulang tahun akun + progress bar
+	local anivCard = panel(card, UDim2.fromOffset(319, 64), UDim2.fromOffset(16, 362), GREEN, 14, 0.4)
+	label(anivCard, "Account birthday", 12, { Position = UDim2.fromOffset(12, 8), Size = UDim2.fromOffset(100, 18), Font = THEME.FontBold })
+	local anivVal = label(anivCard, "-", 12, { Position = UDim2.fromOffset(112, 8), Size = UDim2.new(1, -120, 0, 18), Font = THEME.FontBold, TextTruncate = Enum.TextTruncate.AtEnd })
+	local barBg = create("Frame", {
+		Position = UDim2.fromOffset(12, 40), Size = UDim2.new(1, -24, 0, 8), BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 0.8, BorderSizePixel = 0, Parent = anivCard,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local barFill = create("Frame", { Size = UDim2.fromScale(0, 1), BackgroundColor3 = GREEN, BorderSizePixel = 0, Parent = barBg }, {
+		create("UICorner", { CornerRadius = UDim.new(1, 0) }),
+	})
+
+	local function header(text)
+		local h = create("Frame", { Size = UDim2.fromOffset(COL_W, 24), BackgroundTransparency = 1, LayoutOrder = nextOrder(), Parent = cur })
+		create("Frame", {
+			Position = UDim2.fromOffset(2, 6), Size = UDim2.fromOffset(3, 12), BackgroundColor3 = ACCENT, BorderSizePixel = 0, Parent = h,
+		}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+		label(h, text, 12, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -14, 1, 0), Font = THEME.FontBold, TextColor3 = THEME.SubText })
+	end
+
+	local function row(icon, title, height)
+		local h = height or 38
+		local r = panel(cur, UDim2.fromOffset(COL_W, h), nil, Color3.new(1, 1, 1), 12, 0.6)
+		r.LayoutOrder = nextOrder()
+		label(r, title, 13, { Position = UDim2.fromOffset(14, 0), Size = UDim2.fromOffset(100, h), Font = THEME.FontBold, TextColor3 = THEME.SubText })
+		return label(r, "-", 13, {
+			Position = UDim2.fromOffset(120, 0), Size = UDim2.new(1, -130, 1, 0), Font = THEME.FontBold,
+			TextWrapped = true, TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+	end
+
+	local function button(parent, text, size, pos, onClick)
+		local b = create("TextButton", {
+			Size = size, Position = pos or UDim2.new(), BackgroundColor3 = THEME.Dark, BackgroundTransparency = 0.35, Text = text,
+			TextSize = 12, Font = THEME.FontBold, TextColor3 = THEME.Text, AutoButtonColor = false, BorderSizePixel = 0, Parent = parent,
+		}, {
+			create("UICorner", { CornerRadius = UDim.new(0, 12) }),
+			create("UIStroke", { Color = ACCENT, Thickness = 1.5, Transparency = 0.2, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }),
+		})
+		addPress(b)
+		connect(b.MouseButton1Click, function() onClick(b) end)
+		return b
+	end
+
+	-- --- sedang bermain ---
+	header("NOW PLAYING")
+	local gameCard = panel(cur, UDim2.fromOffset(COL_W, 96), nil, Color3.new(1, 1, 1), 14, 0.5)
+	gameCard.LayoutOrder = nextOrder()
+	local icon = create("ImageLabel", {
+		Position = UDim2.fromOffset(12, 12), Size = UDim2.fromOffset(72, 72), BackgroundColor3 = THEME.Dark,
+		Image = "rbxthumb://type=GameIcon&id=" .. game.GameId .. "&w=150&h=150", Parent = gameCard,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(0, 14) }),
+		create("UIStroke", { Color = YELLOW, Thickness = 2 }),
+	})
+	local gameName = label(gameCard, game.Name ~= "" and game.Name or "Game", 14, {
+		Position = UDim2.fromOffset(96, 8), Size = UDim2.new(1, -106, 0, 38), Font = THEME.FontBold, TextWrapped = true,
+		TextYAlignment = Enum.TextYAlignment.Top, TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+	local gameCreator = label(gameCard, "by -", 11, { Position = UDim2.fromOffset(96, 50), Size = UDim2.new(1, -106, 0, 16), TextColor3 = THEME.SubText })
+	local gamePlayers = label(gameCard, "-", 12, { Position = UDim2.fromOffset(96, 68), Size = UDim2.new(1, -106, 0, 18), TextColor3 = GREEN, Font = THEME.FontBold })
+
+	-- --- detail akun ---
+	cur = right
+	header("ACCOUNT DETAILS")
+	local createdVal = row("", "Created")
+	local ageVal = row("", "Account age")
+	local localeVal = row("", "Locale")
+	local teamVal = row("", "Team")
+	local deviceVal = row("", "Device")
+	local execVal = row("", "Executor")
+	local bioVal = row("", "Bio", 52)
+
+	-- --- detail game ---
+	cur = left
+	header("GAME DETAILS")
+	local placeVal = row("", "Place ID")
+	local jobVal = row("", "Job ID", 52)
+	local playerVal = row("", "Player")
+	local serverVal = row("", "Server")
+
+	-- --- tombol ---
+	local btnRow = create("Frame", { Size = UDim2.fromOffset(COL_W, 36), BackgroundTransparency = 1, LayoutOrder = nextOrder(), Parent = cur })
+	local function copyText(text, btn, restore)
+		local fn = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+		local ok = fn and pcall(fn, text)
+		btn.Text = ok and "Copied" or "Not supported"
+		task.delay(1.2, function() btn.Text = restore end)
+	end
+	button(btnRow, "Copy Place ID", UDim2.new(0.5, -4, 1, 0), UDim2.new(), function(b) copyText(tostring(game.PlaceId), b, "Copy Place ID") end)
+	button(btnRow, "Copy Job ID", UDim2.new(0.5, -4, 1, 0), UDim2.new(0.5, 4, 0, 0), function(b) copyText(game.JobId, b, "Copy Job ID") end)
+	local refreshBtn = button(cur, "Refresh Info", UDim2.fromOffset(COL_W, 36), nil, function() end)
+	refreshBtn.LayoutOrder = nextOrder()
+	connect(idBtn.MouseButton1Click, function() copyText(tostring(player.UserId), idBtn, "ID  " .. player.UserId) end)
+
+	-- ============ SEBELAH KARTU PROFIL (kolom kanan) ============
+	local RW = COL_W
+	local TeleportService = game:GetService("TeleportService")
+	local StatsService = game:GetService("Stats")
+
+	local function rtitle(parent, text)
+		label(parent, text, 12, { Position = UDim2.fromOffset(14, 10), Size = UDim2.new(1, -28, 0, 18), Font = THEME.FontBold, TextColor3 = THEME.SubText })
+	end
+
+	-- 1) statistik server
+	local statPanel = panel(right, UDim2.new(1, 0, 0, 120), nil, ACCENT, 14, 0.3)
+	statPanel.LayoutOrder = -3
+	rtitle(statPanel, "SERVER STATS")
+	local function miniStat(i, color, title)
+		local c = panel(statPanel, UDim2.fromOffset(74, 62), UDim2.fromOffset(14 + (i - 1) * 83, 40), color, 12, 0.15)
+		local v = centered(c, "-", 18, { Position = UDim2.fromOffset(0, 8), Size = UDim2.new(1, 0, 0, 26), TextColor3 = color })
+		centered(c, title, 11, { Position = UDim2.fromOffset(0, 40), Size = UDim2.new(1, 0, 0, 14), TextColor3 = THEME.SubText })
+		return v
+	end
+	local sFps = miniStat(1, GREEN, "FPS")
+	local sPing = miniStat(2, YELLOW, "PING")
+	local sPlayers = miniStat(3, ACCENT, "PLAYER")
+	local sUp = miniStat(4, PURPLE, "UPTIME")
+
+	-- 2) tombol cepat
+	local quickPanel = panel(right, UDim2.new(1, 0, 0, 128), nil, ACCENT, 14, 0.3)
+	quickPanel.LayoutOrder = -2
+	rtitle(quickPanel, "QUICK ACTIONS")
+	local BW = (RW - 28 - 8) / 2
+	local function qbtn(col, row, text, fn)
+		return button(quickPanel, text, UDim2.fromOffset(BW, 34), UDim2.fromOffset(14 + col * (BW + 8), 40 + row * 42), fn)
+	end
+	local function flash(b, msg, restore)
+		b.Text = msg
+		task.delay(1.4, function() if b.Parent then b.Text = restore end end)
+	end
+	qbtn(0, 0, "Copy User ID", function(b) copyText(tostring(player.UserId), b, "Copy User ID") end)
+	qbtn(1, 0, "Copy Profile Link", function(b) copyText("https://www.roblox.com/users/" .. player.UserId .. "/profile", b, "Copy Profile Link") end)
+	qbtn(0, 1, "Rejoin", function(b)
+		flash(b, "Connecting...", "Rejoin")
+		pcall(function()
+			if #Players:GetPlayers() <= 1 then TeleportService:Teleport(game.PlaceId, player)
+			else TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player) end
+		end)
+	end)
+	qbtn(1, 1, "Server Hop", function(b)
+		b.Text = "Searching..."
+		task.spawn(function()
+			local data = httpGet("https://games.roproxy.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100")
+			local target
+			for _, sv in (data and data.data) or {} do
+				if sv.id ~= game.JobId and sv.playing and sv.maxPlayers and sv.playing < sv.maxPlayers then target = sv.id break end
+			end
+			if target then
+				flash(b, "Hopping...", "Server Hop")
+				pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, target, player) end)
+			else
+				flash(b, "No server found", "Server Hop")
+			end
+		end)
+	end)
+
+	-- 3) tentang
+	local aboutPanel = panel(right, UDim2.new(1, 0, 0, 178), nil, ACCENT, 14, 0.3)
+	aboutPanel.LayoutOrder = -1
+	rtitle(aboutPanel, "ABOUT")
+	local function arow(i, key, val)
+		label(aboutPanel, key, 13, { Position = UDim2.fromOffset(14, 40 + (i - 1) * 26), Size = UDim2.fromOffset(90, 18), TextColor3 = THEME.SubText })
+		return label(aboutPanel, val, 13, {
+			Position = UDim2.fromOffset(110, 40 + (i - 1) * 26), Size = UDim2.new(1, -124, 0, 18), Font = THEME.FontBold,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+	end
+	arow(1, "Script", CONFIG.Name)
+	arow(2, "Version", (CONFIG.Subtitle:match("v[%d%.]+")) or "-")
+	arow(3, "Player", player.DisplayName .. " (@" .. player.Name .. ")")
+	local aExec = arow(4, "Executor", "-")
+	local okX, xn, xv = pcall(identifyexecutor)
+	aExec.Text = (okX and xn) and (xn .. (xv and (" " .. xv) or "")) or "Not detected"
+	arow(5, "Loaded", os.date("%H:%M:%S • %d/%m/%Y"))
+
+	-- update statistik: FPS tiap 0.5 dtk, lainnya tiap 1 dtk
+	do
+		local frames, last = 0, os.clock()
+		connect(RunService.RenderStepped, function()
+			frames += 1
+			local now = os.clock()
+			if now - last >= 0.5 then
+				sFps.Text = tostring(math.round(frames / (now - last)))
+				frames, last = 0, now
+			end
+		end)
+	end
+	task.spawn(function()
+		while card.Parent do
+			local okP, ping = pcall(function() return StatsService.Network.ServerStatsItem["Data Ping"]:GetValue() end)
+			sPing.Text = okP and (math.round(ping) .. "ms") or "-"
+			sPlayers.Text = ("%d/%d"):format(#Players:GetPlayers(), Players.MaxPlayers)
+			sUp.Text = fmtDur(workspace.DistributedGameTime)
+			task.wait(1)
+		end
+	end)
+
+	-- ============ ISI DATA ============
+	local function fmtDate(t) return ("%s, %d %s %d"):format(HARI[t.wday], t.day, BULAN[t.month], t.year) end
+
+	local function applyJoin(joinT)
+		local nowT = os.time()
+		local jd, nd = os.date("!*t", joinT), os.date("!*t", nowT)
+		local y, m, d = diffYMD(jd, nd)
+		local totalDays = math.floor((nowT - joinT) / 86400)
+
+		createdVal.Text = fmtDate(jd)
+		local parts = {}
+		if y > 0 then table.insert(parts, y .. " years") end
+		if m > 0 or y > 0 then table.insert(parts, m .. " months") end
+		table.insert(parts, d .. " days")
+		ageVal.Text = table.concat(parts, " ") .. (" (%d days)"):format(totalDays)
+		chipDay.Text = "Joined " .. HARI[jd.wday]
+		chipAge.Text = y > 0 and ("%d years+"):format(y) or ("%d months"):format(m)
+
+		local todayMid = os.time({ year = nd.year, month = nd.month, day = nd.day, hour = 0 })
+		local annivYear = nd.year
+		local annivT = os.time({ year = annivYear, month = jd.month, day = jd.day, hour = 0 })
+		if annivT < todayMid then
+			annivYear += 1
+			annivT = os.time({ year = annivYear, month = jd.month, day = jd.day, hour = 0 })
+		end
+		local daysLeft = math.floor((annivT - todayMid) / 86400 + 0.5)
+		local nth = annivYear - jd.year
+		anivVal.Text = daysLeft == 0 and ("Today! (year %d)"):format(nth) or ("%d days left (year %d)"):format(daysLeft, nth)
+		tween(barFill, 0.9, { Size = UDim2.fromScale(math.clamp((365 - daysLeft) / 365, 0, 1), 1) })
+	end
+
+	local function refreshStatic()
+		applyJoin(os.time() - player.AccountAge * 86400) -- fallback dari AccountAge
+		bioVal.Text = (CONFIG.ProfileBio and CONFIG.ProfileBio ~= "") and CONFIG.ProfileBio or "-"
+		followersVal.Text = CONFIG.ProfileFollowers and tostring(CONFIG.ProfileFollowers) or "-"
+		followingVal.Text = CONFIG.ProfileFollowing and tostring(CONFIG.ProfileFollowing) or "-"
+
+		local okL, loc = pcall(function() return LocalizationService.RobloxLocaleId end)
+		localeVal.Text = okL and loc or "-"
+		teamVal.Text = player.Team and player.Team.Name or "-"
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(0, 0)
+		local mobile = UserInputService.TouchEnabled and not UserInputService.KeyboardEnabled
+		deviceVal.Text = ("%s • %d×%d"):format(mobile and "Mobile / Tablet" or "PC", math.floor(vp.X), math.floor(vp.Y))
+		local okE, en, ev = pcall(identifyexecutor)
+		execVal.Text = (okE and en) and (en .. (ev and (" " .. ev) or "")) or "Not detected"
+		placeVal.Text = tostring(game.PlaceId)
+		jobVal.Text = game.JobId ~= "" and game.JobId or "-"
+	end
+
+	local function refreshRemote()
+		task.spawn(function() -- teman (API game, selalu bisa)
+			local ok, count = pcall(function()
+				local pages = Players:GetFriendsAsync(player.UserId)
+				local n = 0
+				while true do
+					n += #pages:GetCurrentPage()
+					if pages.IsFinished then break end
+					pages:AdvanceToNextPageAsync()
+				end
+				return n
+			end)
+			if ok then friendsVal.Text = tostring(count) end
+		end)
+		task.spawn(function() -- pengikut / mengikuti / bio / tanggal dibuat (butuh request executor)
+			local id = player.UserId
+			local f = httpGet("https://friends.roproxy.com/v1/users/" .. id .. "/followers/count")
+			if f and f.count then followersVal.Text = tostring(f.count) end
+			local g = httpGet("https://friends.roproxy.com/v1/users/" .. id .. "/followings/count")
+			if g and g.count then followingVal.Text = tostring(g.count) end
+			local u = httpGet("https://users.roproxy.com/v1/users/" .. id)
+			if u then
+				if u.description then bioVal.Text = u.description ~= "" and u.description or "-" end
+				local y, mo, d, h, mi, s = tostring(u.created or ""):match("(%d+)-(%d+)-(%d+)T(%d+):(%d+):(%d+)")
+				if y then
+					applyJoin(os.time({ year = tonumber(y), month = tonumber(mo), day = tonumber(d), hour = tonumber(h), min = tonumber(mi), sec = tonumber(s) }))
+				end
+			end
+		end)
+		task.spawn(function() -- info game
+			local ok, info = pcall(function() return MarketplaceService:GetProductInfo(game.PlaceId) end)
+			if ok and info then
+				gameName.Text = info.Name or gameName.Text
+				gameCreator.Text = "by " .. ((info.Creator and info.Creator.Name) or "-")
+			end
+		end)
+	end
+
+	connect(refreshBtn.MouseButton1Click, function()
+		refreshBtn.Text = "Loading..."
+		refreshStatic()
+		refreshRemote()
+		task.delay(1, function() refreshBtn.Text = "Refresh Info" end)
+	end)
+
+	local function tick1()
+		local t = os.date("*t")
+		clockLbl.Text = ("%02d:%02d:%02d"):format(t.hour, t.min, t.sec)
+		dateLbl.Text = fmtDate(t)
+		sessLbl.Text = "Session " .. fmtDur(os.clock() - startClock)
+		local up = fmtDur(workspace.DistributedGameTime)
+		serverVal.Text = "up " .. up
+		local cnt = ("%d/%d"):format(#Players:GetPlayers(), Players.MaxPlayers)
+		playerVal.Text = cnt
+		gamePlayers.Text = "" .. cnt .. " players • up " .. up
+	end
+
+	refreshStatic()
+	refreshRemote()
+	tick1()
+	task.spawn(function()
+		while card.Parent do
+			task.wait(1)
+			tick1()
+		end
+	end)
+end
+
+-- ---------- FPS HUD (melayang di luar jendela, bisa digeser) ----------
+local hud = {}
+do
+	local frame = create("Frame", {
+		Name = "FpsHud", Position = UDim2.fromOffset(14, 62), Size = UDim2.fromOffset(118, 40),
+		BackgroundColor3 = THEME.Dark, BackgroundTransparency = 0.22, BorderSizePixel = 0, Active = true,
+		Visible = true, ZIndex = 60, Parent = gui,
+	}, { create("UICorner", { CornerRadius = UDim.new(0, 14) }) })
+	create("UIGradient", { Color = ColorSequence.new(THEME.Mid, THEME.Dark), Rotation = 90, Parent = frame })
+	local stroke = create("UIStroke", { Color = state.Accent, Thickness = 1.5, Transparency = 0.35, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = frame })
+	local dot = create("Frame", {
+		Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(12, 16), BackgroundColor3 = state.Accent, BorderSizePixel = 0, Parent = frame,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local value = label(frame, "--", 20, {
+		Position = UDim2.fromOffset(26, 0), Size = UDim2.fromOffset(48, 40), Font = THEME.FontBold, TextXAlignment = Enum.TextXAlignment.Right,
+	})
+	label(frame, "FPS", 12, {
+		Position = UDim2.fromOffset(80, 0), Size = UDim2.fromOffset(32, 40), Font = THEME.FontBold, TextColor3 = THEME.SubText,
+	})
+	onAccent(function(c)
+		stroke.Color = c
+		dot.BackgroundColor3 = c
+		value.TextColor3 = c:Lerp(Color3.new(1, 1, 1), 0.35)
+	end)
+
+	-- geser dengan mouse / sentuhan
+	local dragging, startInput, startPos
+	connect(frame.InputBegan, function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, startInput, startPos = true, input.Position, frame.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then dragging = false end
+			end)
+		end
+	end)
+	connect(UserInputService.InputChanged, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - startInput
+			frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
+
+	hud.frame, hud.value = frame, value
+end
+
+-- ---------- pemilih warna tema ----------
+local function createAccentPicker(parent)
+	local r = row(parent)
+	rowTexts(r, "Theme Color", "Choose the UI accent color")
+	local x = -16
+	for _, name in ipairs({ "Mawar", "Ungu", "Cyan", "Biru" }) do
+		local color = THEME.Accents[name]
+		local dot = create("TextButton", {
+			Text = "", AutoButtonColor = false, Size = UDim2.fromOffset(28, 28), Position = UDim2.new(1, x - 28, 0.5, -14),
+			BackgroundColor3 = color, Parent = r,
+		}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+		local ring = create("UIStroke", { Color = Color3.new(1, 1, 1), Thickness = 2.5, Transparency = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = dot })
+		onAccent(function(c) tween(ring, 0.2, { Transparency = (c == color) and 0 or 1 }) end)
+		addPress(dot)
+		connect(dot.MouseButton1Click, function() setAccent(color) end)
+		x = x - 36
+	end
+	return r
+end
+
+-- ============================================================
+-- FEATURES CORE: settings, komponen UI fitur, notifikasi
+-- (dipakai tab Features dan Misc, jadi harus berada SEBELUM buildMisc)
+-- ============================================================
+local FEAT = { alive = true, paused = false, queued = false, cleanups = {}, rel = 0, toastN = 0, cfg = "TheRichHUB_APL.json" }
+FEAT.isGame = game.GameId == 10774764208 -- Anime Pixel Legends
+local HttpService = game:GetService("HttpService")
+
+local S = {
+	-- play
+	AutoSpecials = false, SpeedPick = "Fastest unlocked", WaveReset = 0, LowFx = false, GearAb = false,
+	Queue = false, Order = "WorldBoss,GuildBoss,BossRush,Raid,ElemRush,Arena,Dungeon,Story",
+	Story = "Off", StoryDiff = "Auto", StoryStage = 1, PowerGate = 80,
+	Retry = true, RestAfter = 3, RestMins = 10,
+	Revive = false, ReviveKeep = 0, ReviveMax = 5,
+	-- bosses
+	Raid = false, RaidBoss = "First unlocked", RaidDiff = "NORMAL",
+	Rush = false, RushPick = "First", RushBank = 0,
+	Elem = false, ElemBoss = "Any",
+	WB = false, GBoss = false, SecretFight = false, SecretPower = true,
+	Arena = false, ArenaMax = 110,
+	Dungeon = false, DungeonDiff = 1,
+	-- summon
+	Summon = false, Banner = "Standard", Tier = "Normal", Batch = 10, GemReserve = 5000, SummonMax = 0, StopMythic = true, Want = "",
+	FreeSummon = false, SkipAnim = false, GemCap = 0,
+	-- heroes
+	BestTeam = false, TeamMode = "Meta (2 front, healer, damage)", SwapLevel = 0,
+	AutoLevel = false, LevelWho = "Team", TargetLevel = 0, LevelOrder = "Lowest first",
+	Awaken = false, Dupes = false, Medals = false, Bond = false, Skill = false, SkillPath = "Branch 1 first",
+	ScrollKeep = 0,
+	-- gear
+	EquipGear = false, UpgradeGear = false, UpgradeMin = 1, Reforge = false, ReforgeTier = 3, Salvage = false, SalvageMax = 1, OreKeep = 0,
+	Crests = false, CrestRarity = 3, CrestKeep = 0,
+	-- pets
+	Hatch = false, EggKeep = 0, HatchBatch = 1, Beast = false, EquipPet = false, Fuse = false, SellPets = false, KeepPets = 2, KeepShiny = true,
+	-- ramen
+	Cook = false, Meal = "", MealKeep = 1, Eat = false,
+	-- guild + tavern
+	GuildDaily = false, Donate = 0, GuildClaims = false, GuildShop = false, GuildShopItems = "ekey,scroll,ore,crest,egg", TokenKeep = 0,
+	JoinGuild = false, GuildId = "", Tavern = false, TavernMax = 24, ProtectTeam = true,
+	-- rewards
+	Claims = false, LootBags = false, Codes = "", ArenaShop = false, ArenaShopItems = "gems,scroll,crest,egg,mtoken", Gifts = false, Tutorial = false,
+	-- misc
+	Panel = true, Notify = true, ReloadTP = true, No3D = false, AutoReconnect = true,
+}
+FEAT.S = S
+
+pcall(function()
+	local t = HttpService:JSONDecode(readfile(FEAT.cfg))
+	for k, v in pairs(t) do
+		if S[k] ~= nil and type(v) == type(S[k]) then S[k] = v end
+	end
+end)
+function FEAT.saveNow() pcall(function() writefile(FEAT.cfg, HttpService:JSONEncode(S)) end) end
+function FEAT.save() -- ditunda sebentar supaya tahan-tekan stepper tidak menulis file terus-menerus
+	FEAT.saveTok = (FEAT.saveTok or 0) + 1
+	local tok = FEAT.saveTok
+	task.delay(0.6, function() if tok == FEAT.saveTok then FEAT.saveNow() end end)
+end
+
+-- tombol mouse / jari dilepas: dipakai tahan-tekan pada stepper
+connect(UserInputService.InputEnded, function(i)
+	if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then FEAT.rel += 1 end
+end)
+
+-- ---------- notifikasi (kartu kecil di atas tengah layar) ----------
+local toastHolder = create("Frame", {
+	Name = "Toasts", AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 64), Size = UDim2.fromOffset(360, 0),
+	AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, ZIndex = 70, Parent = gui,
+}, {
+	create("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Center }),
+})
+local function notify(title, text)
+	if not S.Notify then return end
+	FEAT.toastN += 1
+	local f = create("Frame", {
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = THEME.Dark, BackgroundTransparency = 1,
+		BorderSizePixel = 0, LayoutOrder = -FEAT.toastN, Parent = toastHolder,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(0, 14) }),
+		create("UIPadding", { PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10), PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14) }),
+		create("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }),
+	})
+	local stroke = create("UIStroke", { Color = state.Accent, Thickness = 1.5, Transparency = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = f })
+	local t1 = label(f, title, 13, { Size = UDim2.new(1, 0, 0, 18), Font = THEME.FontBold, TextColor3 = state.Accent, TextTransparency = 1, LayoutOrder = 1 })
+	local t2 = label(f, text, 12, {
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+		TextColor3 = THEME.Text, TextTransparency = 1, LayoutOrder = 2,
+	})
+	tween(f, 0.3, { BackgroundTransparency = 0.12 })
+	tween(stroke, 0.3, { Transparency = 0.35 })
+	tween(t1, 0.3, { TextTransparency = 0 })
+	tween(t2, 0.3, { TextTransparency = 0 })
+	task.delay(5, function()
+		if not f.Parent then return end
+		tween(f, 0.3, { BackgroundTransparency = 1 })
+		tween(stroke, 0.3, { Transparency = 1 })
+		tween(t1, 0.3, { TextTransparency = 1 })
+		tween(t2, 0.3, { TextTransparency = 1 })
+		task.delay(0.35, function() if f.Parent then f:Destroy() end end)
+	end)
+end
+FEAT.notify = notify
+
+-- ---------- komponen UI fitur (gaya TheRich, versi ringkas untuk di dalam collapsible) ----------
+local FUI = { repaint = {} }
+function FUI.repaintAll() for _, f in FUI.repaint do pcall(f) end end
+
+local function commas(n)
+	local s = tostring(math.floor(n))
+	local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+	return (out:gsub("^,", ""))
+end
+FUI.commas = commas
+
+-- baris dasar: judul + deskripsi (membungkus, tinggi otomatis) + ruang kontrol di kanan
+function FUI.row(parent, title, desc, rightW)
+	local r = create("TextButton", { Text = "", AutoButtonColor = false, Size = UDim2.new(1, 0, 0, 40), AutomaticSize = Enum.AutomaticSize.Y, Parent = parent })
+	glass(r, 0.6, 10, 0.88)
+	local box = create("Frame", {
+		BackgroundTransparency = 1, Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -((rightW or 60) + 30), 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y, Parent = r,
+	}, {
+		create("UIListLayout", { Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder }),
+		create("UIPadding", { PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10) }),
+	})
+	label(box, title, 13, { Size = UDim2.new(1, 0, 0, 20), Font = THEME.FontBold, TextTruncate = Enum.TextTruncate.AtEnd, LayoutOrder = 1 })
+	if desc and desc ~= "" then
+		label(box, desc, 11, {
+			Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+			TextColor3 = THEME.SubText, LayoutOrder = 2,
+		})
+	end
+	return r
+end
+
+function FUI.section(parent, text)
+	local h = create("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, Parent = parent })
+	local bar = create("Frame", {
+		Position = UDim2.fromOffset(2, 9), Size = UDim2.fromOffset(3, 12), BackgroundColor3 = state.Accent, BorderSizePixel = 0, Parent = h,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	onAccent(function(c) bar.BackgroundColor3 = c end)
+	label(h, string.upper(text), 11, { Position = UDim2.fromOffset(14, 4), Size = UDim2.new(1, -14, 1, -4), Font = THEME.FontBold, TextColor3 = THEME.SubText })
+end
+
+function FUI.toggle(parent, title, key, desc, cb)
+	local r = FUI.row(parent, title, desc, 44)
+	local sw = create("Frame", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -14, 0.5, 0), Size = UDim2.fromOffset(42, 24), BackgroundColor3 = THEME.Off, Parent = r,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local knob = create("Frame", {
+		Size = UDim2.fromOffset(18, 18), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = Color3.new(1, 1, 1), Parent = sw,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local function paint(animate)
+		local on, t = S[key], animate and 0.2 or 0
+		tween(sw, t, { BackgroundColor3 = on and state.Accent or THEME.Off })
+		tween(knob, t, { Position = on and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3) })
+	end
+	onAccent(function() paint(false) end)
+	table.insert(FUI.repaint, function() paint(true) end)
+	connect(r.MouseButton1Click, function()
+		S[key] = not S[key]
+		paint(true)
+		FEAT.save()
+		if cb then task.spawn(cb, S[key]) end
+	end)
+	return r
+end
+
+function FUI.choice(parent, title, key, opts, desc, cb)
+	local longest = 0
+	for _, o in opts do longest = math.max(longest, #tostring(o)) end
+	local w = math.clamp(longest * 7 + 28, 90, 240)
+	local r = FUI.row(parent, title, desc, w + 6)
+	local b = create("TextButton", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(w, 28),
+		BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.82, AutoButtonColor = false,
+		Font = THEME.FontBold, TextSize = 12, TextColor3 = THEME.Text, TextTruncate = Enum.TextTruncate.AtEnd, Text = "", Parent = r,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(0, 9) }),
+		create("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }),
+	})
+	local function paint() b.Text = tostring(S[key]) end
+	paint()
+	table.insert(FUI.repaint, paint)
+	addPress(b)
+	connect(b.MouseButton1Click, function()
+		local i = table.find(opts, S[key]) or 0
+		S[key] = opts[i % #opts + 1]
+		paint()
+		FEAT.save()
+		if cb then task.spawn(cb, S[key]) end
+	end)
+	return r
+end
+
+-- stepper dengan tahan-tekan (makin lama makin cepat)
+function FUI.stepper(parent, title, key, min, max, step, desc, cb)
+	local r = FUI.row(parent, title, desc, 150)
+	local valueLabel = label(r, "", 13, {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -42, 0.5, 0), Size = UDim2.fromOffset(72, 26),
+		TextXAlignment = Enum.TextXAlignment.Center, Font = THEME.FontBold,
+	})
+	local function paint() valueLabel.Text = commas(S[key]) end
+	paint()
+	table.insert(FUI.repaint, paint)
+	local function change(delta)
+		S[key] = math.clamp(S[key] + delta, min, max)
+		paint()
+		FEAT.save()
+		if cb then task.spawn(cb, S[key]) end
+	end
+	local function stepBtn(text, x, delta)
+		local b = create("TextButton", {
+			Text = text, TextSize = 16, Font = THEME.FontBold, TextColor3 = THEME.Text, AutoButtonColor = false,
+			AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, x, 0.5, 0), Size = UDim2.fromOffset(28, 28),
+			BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.82, Parent = r,
+		}, { create("UICorner", { CornerRadius = UDim.new(0, 9) }) })
+		addPress(b)
+		connect(b.MouseButton1Down, function()
+			local rel = FEAT.rel
+			change(delta)
+			task.spawn(function()
+				task.wait(0.4)
+				local n = 0
+				while FEAT.rel == rel and b.Parent and FEAT.alive do
+					n += 1
+					change(delta * (n > 15 and 5 or 1))
+					task.wait(0.08)
+				end
+			end)
+		end)
+	end
+	stepBtn("+", -12, step)
+	stepBtn("–", -122, -step)
+	return r
+end
+
+-- kolom teks: menyimpan ke S[key] (opsional) dan bisa divalidasi
+function FUI.input(parent, title, key, placeholder, desc, validate, cb)
+	local r = FUI.row(parent, title, desc, 200)
+	local box = create("TextBox", {
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(190, 28),
+		BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.82, Text = key and tostring(S[key]) or "",
+		PlaceholderText = placeholder or "", ClearTextOnFocus = false, TextSize = 12, Font = THEME.FontBold, TextColor3 = THEME.Text,
+		PlaceholderColor3 = THEME.SubText, TextTruncate = Enum.TextTruncate.AtEnd, TextXAlignment = Enum.TextXAlignment.Left, Parent = r,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(0, 9) }),
+		create("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) }),
+	})
+	if key then table.insert(FUI.repaint, function() box.Text = tostring(S[key]) end) end
+	connect(box.FocusLost, function(enter)
+		local t = box.Text
+		if validate and not validate(t) then
+			if key then box.Text = tostring(S[key]) end
+			return
+		end
+		if key then S[key] = t; FEAT.save() end
+		if cb then task.spawn(cb, t, enter) end
+	end)
+	return box
+end
+
+function FUI.button(parent, title, btnText, desc, fn)
+	local r = FUI.row(parent, title, desc, 116)
+	local b = create("TextButton", {
+		Text = btnText, TextSize = 12, Font = THEME.FontBold, TextColor3 = Color3.new(1, 1, 1), AutoButtonColor = false,
+		AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(104, 28), BackgroundColor3 = state.Accent, Parent = r,
+	}, { create("UICorner", { CornerRadius = UDim.new(0, 9) }) })
+	onAccent(function(c) b.BackgroundColor3 = c end)
+	addPress(b)
+	connect(b.MouseButton1Click, function() task.spawn(fn, b) end)
+	return b
+end
+
+-- kartu teks (mendukung RichText); mengembalikan fungsi pengubah teks
+function FUI.note(parent, text, inset)
+	local r = create("Frame", { Size = UDim2.new(1, inset or 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, Parent = parent })
+	glass(r, 0.6, 10, 0.88)
+	create("UIPadding", { PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10), PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14), Parent = r })
+	local l = label(r, text, 12, {
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+		RichText = true, TextColor3 = THEME.SubText,
+	})
+	return function(t) if l.Text ~= t then l.Text = t end end, r
+end
+
+-- ---------- MISC ----------
+local function buildMisc()
+	local sf = newSettingsPage("Misc", "Misc", "Theme color, FPS counter, anti lag, anti AFK, reconnect, 3D rendering, and server tools.")
+	local TeleportService = game:GetService("TeleportService")
+	local VirtualUser = game:GetService("VirtualUser")
+
+	createAccentPicker(sf)
+
+	-- ===== FPS COUNTER =====
+	createToggle(sf, "FPS Counter", "Show a draggable FPS counter on screen (top-left). Drag it to move.", true, function(v)
+		hud.frame.Visible = v
+	end)
+
+	-- ===== ANTI LAG =====
+	local lag = {
+		on = false, parts = setmetatable({}, { __mode = "k" }), fx = setmetatable({}, { __mode = "k" }),
+		shadows = nil, quality = nil, conn = nil,
+	}
+	local FX = { "ParticleEmitter", "Trail", "Smoke", "Fire", "Sparkles", "Beam" }
+	local function lagApply(d)
+		if d:IsA("BasePart") then
+			if not lag.parts[d] then lag.parts[d] = { d.Material, d.Reflectance, d.CastShadow } end
+			d.Material, d.Reflectance, d.CastShadow = Enum.Material.Plastic, 0, false
+			return
+		end
+		for _, cls in FX do
+			if d:IsA(cls) then
+				if lag.fx[d] == nil then lag.fx[d] = d.Enabled end
+				d.Enabled = false
+				return
+			end
+		end
+	end
+	local function setAntiLag(v)
+		lag.on = v
+		if v then
+			lag.shadows = Lighting.GlobalShadows
+			Lighting.GlobalShadows = false
+			pcall(function()
+				lag.quality = settings().Rendering.QualityLevel
+				settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+			end)
+			for _, e in Lighting:GetChildren() do
+				if e:IsA("PostEffect") and lag.fx[e] == nil then lag.fx[e] = e.Enabled; e.Enabled = false end
+			end
+			lag.conn = connect(workspace.DescendantAdded, function(d) if lag.on then lagApply(d) end end)
+			for i, d in workspace:GetDescendants() do
+				if not lag.on then return end
+				lagApply(d)
+				if i % 400 == 0 then task.wait() end
+			end
+		else
+			if lag.conn then lag.conn:Disconnect(); lag.conn = nil end
+			if lag.shadows ~= nil then Lighting.GlobalShadows = lag.shadows end
+			pcall(function() if lag.quality then settings().Rendering.QualityLevel = lag.quality end end)
+			for d, o in lag.parts do
+				if d.Parent then d.Material, d.Reflectance, d.CastShadow = o[1], o[2], o[3] end
+			end
+			for d, en in lag.fx do
+				if d.Parent then d.Enabled = en end
+			end
+			table.clear(lag.parts)
+			table.clear(lag.fx)
+		end
+	end
+	createToggle(sf, "Anti Lag", "Lower graphics (no shadows, effects, or heavy textures) to boost FPS", false, setAntiLag)
+
+	-- ===== ANTI AFK =====
+	local afkConn
+	createToggle(sf, "Anti AFK", "Prevent being kicked for idling too long (20 minutes)", false, function(v)
+		if v then
+			afkConn = connect(player.Idled, function()
+				pcall(function()
+					VirtualUser:CaptureController()
+					VirtualUser:ClickButton2(Vector2.new())
+					if FEAT.onIdle then FEAT.onIdle() end
+				end)
+			end)
+		elseif afkConn then
+			afkConn:Disconnect()
+			afkConn = nil
+		end
+	end)
+
+	-- ===== REJOIN =====
+	createAction(sf, "Rejoin", "Rejoin the same server (or find a new one if you are alone)", "Rejoin", function(b)
+		b.Text = "..."
+		pcall(function()
+			if #Players:GetPlayers() <= 1 then TeleportService:Teleport(game.PlaceId, player)
+			else TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player) end
+		end)
+		task.delay(3, function() if b.Parent then b.Text = "Rejoin" end end)
+	end)
+
+	-- ===== SERVER HOP =====
+	createAction(sf, "Server Hop", "Move to another server that is not full (needs an executor with HTTP requests)", "Hop", function(b)
+		b.Text = "..."
+		local data = httpGet("https://games.roproxy.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=Asc&limit=100")
+		local target
+		for _, sv in (data and data.data) or {} do
+			if sv.id ~= game.JobId and sv.playing and sv.maxPlayers and sv.playing < sv.maxPlayers then target = sv.id break end
+		end
+		if target then
+			b.Text = "OK"
+			pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, target, player) end)
+		else
+			b.Text = "Failed"
+		end
+		task.delay(2, function() if b.Parent then b.Text = "Hop" end end)
+	end)
+
+	-- ===== AUTO RECONNECT =====
+	do
+		local GS = game:GetService("GuiService")
+		local names = {
+			DisconnectConnectionLost = true, DisconnectTimeout = true, DisconnectReceivePacketError = true,
+			DisconnectReceivePacketStreamError = true, DisconnectSendPacketError = true, DisconnectRaknetErrors = true,
+			DisconnectNoResponse = true, DisconnectTransportIoInternetError = true,
+		}
+		local codes = {}
+		pcall(function() for _, e in Enum.ConnectionError:GetEnumItems() do if names[e.Name] then codes[e.Value] = true end end end)
+		local function supported(code)
+			if typeof(code) == "EnumItem" then return names[code.Name] == true end
+			return codes[tonumber(code)] == true
+		end
+		local function getCode()
+			local okc, code = pcall(GS.GetErrorCode, GS)
+			if okc and code and (typeof(code) ~= "EnumItem" or code.Value ~= 0) and code ~= 0 then return code end
+			-- fallback for executors that cannot read the engine error code (never inferred from kick text)
+			local okp, res = pcall(function()
+				local prompt = game:GetService("CoreGui"):FindFirstChild("RobloxPromptGui")
+				prompt = prompt and prompt:FindFirstChild("promptOverlay")
+				prompt = prompt and prompt:FindFirstChild("ErrorPrompt")
+				if prompt and prompt.Visible then
+					for _, d in prompt:GetDescendants() do
+						if d:IsA("TextLabel") then
+							local n = d.Text:match("[Ee]rror [Cc]ode:%s*(%d+)")
+							if n then return tonumber(n) end
+						end
+					end
+				end
+				return 0
+			end)
+			return okp and res or 0
+		end
+		local RC = { pending = false, attempts = 0, nextAt = 0, placeId = game.PlaceId, exhausted = false, transferring = false, transferAt = 0 }
+		local function tick()
+			if not S.AutoReconnect then return end
+			local okc, code = pcall(getCode)
+			if not okc then return end
+			if not supported(code) then
+				RC.pending, RC.attempts, RC.exhausted, RC.transferring = false, 0, false, false
+				return
+			end
+			if RC.exhausted then return end
+			local t = os.clock()
+			if not RC.pending then
+				RC.pending = true
+				RC.nextAt = t + 5
+				notify("Auto Reconnect", "Connection lost. Reconnect attempt in 5 seconds.")
+			end
+			if RC.transferring and t - RC.transferAt < 45 then return end
+			if t < RC.nextAt then return end
+			RC.transferring = false
+			RC.attempts += 1
+			notify("Auto Reconnect", "Reconnecting (" .. RC.attempts .. "/5). Your internet must be available.")
+			RC.nextAt = t + math.min(60, 5 * 2 ^ RC.attempts)
+			pcall(function() TeleportService:Teleport(RC.placeId, player) end)
+			if RC.attempts >= 5 then
+				RC.exhausted = true
+				notify("Auto Reconnect", "Reconnect attempts finished. Rejoin manually if the connection is still unavailable.")
+			end
+		end
+		createToggle(sf, "Auto Reconnect", "Retries up to 5 times after a connection loss or timeout. May return to the lobby.", S.AutoReconnect, function(v)
+			S.AutoReconnect = v
+			FEAT.save()
+			RC.pending, RC.attempts, RC.exhausted, RC.transferring = false, 0, false, false
+		end)
+		pcall(function()
+			connect(TeleportService.TeleportInitFailed, function(p) if p == player and RC.pending then RC.transferring = false end end)
+		end)
+		pcall(function()
+			connect(player.OnTeleport, function(st)
+				if RC.pending and (st == Enum.TeleportState.Started or st == Enum.TeleportState.InProgress) then
+					RC.transferring, RC.transferAt = true, os.clock()
+				elseif st == Enum.TeleportState.Failed then
+					RC.transferring = false
+				end
+			end)
+		end)
+		task.spawn(function() -- rejoin the experience's entry place, not a reserved run instance
+			local data = httpGet("https://games.roproxy.com/v1/games?universeIds=" .. game.GameId)
+			local g = data and data.data and data.data[1]
+			if g and g.rootPlace and type(g.rootPlace.id) == "number" then RC.placeId = g.rootPlace.id end
+		end)
+		task.spawn(function()
+			while FEAT.alive do
+				pcall(tick)
+				task.wait(1)
+			end
+		end)
+	end
+
+	-- ===== 3D RENDERING =====
+	do
+		local blackGui
+		local function set3d(on) -- 3D off: Roblox shows white behind the UI, so a black screen is laid under it
+			pcall(function() RunService:Set3dRenderingEnabled(on) end)
+			if on then
+				if blackGui then pcall(function() blackGui:Destroy() end) blackGui = nil end
+				return
+			end
+			if blackGui and blackGui.Parent then return end
+			blackGui = create("ScreenGui", { Name = "TheRichHUB_Black", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = -1 }, {
+				create("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0 }),
+			})
+			pcall(function() blackGui.Parent = pickParent() end)
+			if blackGui.Parent == nil then blackGui.Parent = playerGui end
+		end
+		table.insert(FEAT.cleanups, function() set3d(true) end)
+		createToggle(sf, "Turn Off 3D Rendering", "Black screen and much less GPU usage, for AFK time.", S.No3D, function(v)
+			S.No3D = v
+			FEAT.save()
+			set3d(not v)
+		end)
+		if S.No3D then set3d(false) end
+	end
+
+	-- ===== FEATURE EXTRAS (only in Anime Pixel Legends) =====
+	if FEAT.isGame then
+		createToggle(sf, "Live Panel", "Small draggable panel: mode, power, wave, gems, spending, eggs and claim counts.", S.Panel, function(v)
+			S.Panel = v
+			FEAT.save()
+			if FEAT.setPanel then FEAT.setPanel(v) end
+		end)
+		createToggle(sf, "Notifications", "Show small notices at the top of the screen.", S.Notify, function(v)
+			S.Notify = v
+			FEAT.save()
+		end)
+		createAction(sf, "Stop Every Auto Feature", "Turns every toggle in the Features tab off.", "Stop All", function(b)
+			b.Text = FEAT.stopAll and "Done" or "Loading..."
+			if FEAT.stopAll then FEAT.stopAll() end
+			task.delay(1.5, function() if b.Parent then b.Text = "Stop All" end end)
+		end)
+	end
+
+	-- ===== RELOAD AFTER TELEPORT =====
+	do
+		local function queueReload()
+			if CONFIG.ReloadSource == "" or not queue_on_teleport or not S.ReloadTP or FEAT.queued then return end
+			FEAT.queued = true
+			local url = CONFIG.ReloadSource
+			local sep = url:find("?", 1, true) and "&t=" or "?t="
+			local code = ("if not game:IsLoaded() then game.Loaded:Wait() end task.wait(3) loadstring(game:HttpGet(%q .. %q .. os.time()))()"):format(url, sep)
+			pcall(queue_on_teleport, code)
+		end
+		createToggle(sf, "Reload After Teleport", "Runs the script again after a rejoin or server hop. Set CONFIG.ReloadSource to your script's raw URL first.", S.ReloadTP, function(v)
+			S.ReloadTP = v
+			FEAT.save()
+			if v then queueReload()
+			elseif clear_teleport_queue then pcall(clear_teleport_queue) FEAT.queued = false end
+		end)
+		queueReload()
+		connect(player.OnTeleport, function(st) if st == Enum.TeleportState.Started then queueReload() end end)
+	end
+
+	-- ===== SERVER TOOLS =====
+	do
+		local function findServers(mode)
+			local maxP = Players.MaxPlayers
+			local lo = maxP <= 6 and 1 or 2
+			local hi = math.min(5, math.max(lo, math.floor(maxP / 2)))
+			local picks, cursor, reached = {}, nil, false
+			for _ = 1, 3 do
+				local data = httpGet("https://games.roproxy.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=" .. (mode == "small" and "Asc" or "Desc") .. "&excludeFullGames=true&limit=100" .. (cursor and ("&cursor=" .. cursor) or ""))
+				if not data then break end
+				reached = true
+				for _, sv in data.data or {} do
+					local free = (sv.maxPlayers or 0) - (sv.playing or 0)
+					if sv.id ~= game.JobId and free > 0 and (mode ~= "full" or (free >= lo and free <= hi)) then table.insert(picks, sv) end
+				end
+				cursor = data.nextPageCursor
+				if #picks > 0 or not cursor then break end
+			end
+			return picks, reached
+		end
+		local function joinServer(b, mode)
+			b.Text = "..."
+			local picks, reached = findServers(mode)
+			if not reached then
+				b.Text = "No HTTP"
+			elseif #picks == 0 then
+				b.Text = "None found"
+			else
+				local pick
+				if mode == "small" then
+					table.sort(picks, function(x, y) return (x.playing or 0) < (y.playing or 0) end)
+					pick = picks[1]
+				else
+					pick = picks[math.random(#picks)]
+				end
+				b.Text = "OK"
+				pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, pick.id, player) end)
+			end
+			task.delay(2, function() if b.Parent then b.Text = "Join" end end)
+		end
+		createAction(sf, "Join Small Server", "Move to the emptiest public server (needs an executor with HTTP requests)", "Join", function(b) joinServer(b, "small") end)
+		createAction(sf, "Join Full Server", "Move to a server with very limited spots left", "Join", function(b) joinServer(b, "full") end)
+
+		local idRow = row(sf)
+		rowTexts(idRow, "Join by Server ID", "Paste a Job ID, then press Enter")
+		local idBox = create("TextBox", {
+			Text = "", PlaceholderText = "Job ID", ClearTextOnFocus = false, TextSize = 12, Font = THEME.FontBold, TextColor3 = THEME.Text,
+			PlaceholderColor3 = THEME.SubText, TextTruncate = Enum.TextTruncate.AtEnd, TextXAlignment = Enum.TextXAlignment.Left,
+			Size = UDim2.fromOffset(170, 32), Position = UDim2.new(1, -186, 0.5, -16),
+			BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.82, Parent = idRow,
+		}, {
+			create("UICorner", { CornerRadius = UDim.new(0, 10) }),
+			create("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }),
+		})
+		connect(idBox.FocusLost, function(enter)
+			local t = idBox.Text
+			if enter and #t > 10 then
+				pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, t, player) end)
+			end
+		end)
+
+		createAction(sf, "Copy Server ID", "Copy this server's Job ID", "Copy", function(b)
+			local fn = setclipboard or toclipboard or (Clipboard and Clipboard.set)
+			local okc = fn and pcall(fn, game.JobId)
+			b.Text = okc and "Copied" or "N/A"
+			task.delay(1.4, function() if b.Parent then b.Text = "Copy" end end)
+		end)
+	end
+end
+
+-- ---------- komponen tambahan (collapsible, mini toggle, info) ----------
+local function createCollapsible(parent, title, desc, onToggle)
+	local wrap = create("Frame", {
+		Size = UDim2.new(1, -10, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = parent,
+	}, {
+		create("UIListLayout", {
+			Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Right,
+		}),
+	})
+	local head = create("TextButton", { Text = "", AutoButtonColor = false, Size = UDim2.new(1, 0, 0, 56), LayoutOrder = 1, Parent = wrap })
+	glass(head, 0.55, 14, 0.85)
+	label(head, title, 15, { Position = UDim2.fromOffset(16, 9), Size = UDim2.new(1, -170, 0, 20), Font = THEME.FontBold })
+	local descLbl = label(head, desc or "", 13, { Position = UDim2.fromOffset(16, 31), Size = UDim2.new(1, -170, 0, 18), TextColor3 = THEME.SubText })
+	local chev = label(head, "›", 26, {
+		Position = UDim2.new(1, -36, 0, 0), Size = UDim2.fromOffset(24, 56), TextXAlignment = Enum.TextXAlignment.Center, Font = THEME.FontBold,
+		TextColor3 = THEME.SubText,
+	})
+	local body = create("Frame", {
+		Size = UDim2.new(1, -16, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Visible = false, LayoutOrder = 2, Parent = wrap,
+	}, {
+		create("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }),
+	})
+	addPress(head)
+	local open = false
+	connect(head.MouseButton1Click, function()
+		open = not open
+		body.Visible = open
+		tween(chev, 0.2, { Rotation = open and 90 or 0 })
+		if onToggle then task.spawn(onToggle, open, body) end
+	end)
+	return { wrap = wrap, head = head, body = body, setDesc = function(t) descLbl.Text = t end, isOpen = function() return open end }
+end
+
+local function miniRow(parent, height)
+	local r = create("TextButton", { Text = "", AutoButtonColor = false, Size = UDim2.new(1, 0, 0, height or 38), Parent = parent })
+	glass(r, 0.6, 10, 0.88)
+	return r
+end
+
+local function miniToggle(parent, text, default, callback)
+	local r = miniRow(parent, 38)
+	label(r, text, 13, { Position = UDim2.fromOffset(14, 0), Size = UDim2.new(1, -90, 1, 0), Font = THEME.FontBold })
+	local sw = create("Frame", {
+		Size = UDim2.fromOffset(40, 22), Position = UDim2.new(1, -54, 0.5, -11), BackgroundColor3 = THEME.Off, Parent = r,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local knob = create("Frame", {
+		Size = UDim2.fromOffset(16, 16), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = Color3.new(1, 1, 1), Parent = sw,
+	}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+	local value = default and true or false
+	local function paint(animate)
+		local t = animate and 0.2 or 0
+		tween(sw, t, { BackgroundColor3 = value and state.Accent or THEME.Off })
+		tween(knob, t, { Position = value and UDim2.fromOffset(21, 3) or UDim2.fromOffset(3, 3) })
+	end
+	onAccent(function() paint(false) end)
+	connect(r.MouseButton1Click, function()
+		value = not value
+		paint(true)
+		if callback then callback(value) end
+	end)
+	return r
+end
+
+local function createInfo(parent, title, text)
+	local r = create("Frame", { Size = UDim2.new(1, -10, 0, 62), Parent = parent })
+	glass(r, 0.55, 14, 0.85)
+	label(r, title, 15, { Position = UDim2.fromOffset(16, 10), Size = UDim2.new(1, -32, 0, 20), Font = THEME.FontBold })
+	return label(r, text, 13, { Position = UDim2.fromOffset(16, 33), Size = UDim2.new(1, -32, 0, 18), TextColor3 = THEME.SubText, TextTruncate = Enum.TextTruncate.AtEnd })
+end
+
+local function clearBody(body)
+	for _, ch in ipairs(body:GetChildren()) do
+		if not ch:IsA("UIListLayout") then ch:Destroy() end
+	end
+end
+
+-- ---------- FEATURES (Anime Pixel Legends) ----------
+-- Logika fitur dipindahkan dari "Anime Pixel Legends Hub"; tampilannya memakai komponen TheRich.
+local function buildFeaturesBody(sf)
+	if not game:IsLoaded() then game.Loaded:Wait() end
+	local RS = game:GetService("ReplicatedStorage")
+	local LP = player
+	local function conn(sig, f) return connect(sig, function(...) pcall(f, ...) end) end
+	local function loop(dt, f)
+		task.spawn(function()
+			while FEAT.alive do
+				if not FEAT.paused then pcall(f) end
+				task.wait(type(dt) == "function" and dt() or dt)
+			end
+		end)
+	end
+
+	----------------------------------------------------------------- game access
+	local R = RS:WaitForChild("Remotes", 30)
+	if not R then
+		FUI.note(sf, "Game remotes were not found. Rejoin the game and run the script again.", -10)
+		return
+	end
+	local function call(name, ...) -- the game's own request, same arguments its menus send
+		if name:find("Admin") then return nil end -- never touch the admin remotes
+		local r = R:FindFirstChild(name)
+		if not (r and r:IsA("RemoteFunction")) then return nil end
+		local okc, res = pcall(r.InvokeServer, r, ...)
+		if okc and type(res) == "table" then return res end
+		return nil
+	end
+	local function fire(name, ...) local r = R:FindFirstChild(name) if r and r:IsA("RemoteEvent") then pcall(r.FireServer, r, ...) end end
+	local function ok(res) return type(res) == "table" and res.ok ~= false end
+	local function side(fn, ...) -- game module calls run in a throwaway thread: they can strip executor capabilities from the caller
+		local res
+		task.spawn(function(...) res = table.pack(pcall(fn, ...)) end, ...)
+		local t0 = os.clock()
+		while not res do if os.clock() - t0 > 10 then return nil end task.wait() end
+		if not res[1] then return nil end
+		return table.unpack(res, 2, res.n)
+	end
+	local function mod(folder, n) local f = RS:FindFirstChild(folder) local m = f and f:FindFirstChild(n) return m and m:IsA("ModuleScript") and side(require, m) or nil end
+	local function M(t, fn, ...) local f = type(t) == "table" and t[fn] if type(f) ~= "function" then return nil end return side(f, ...) end
+	local GM = {}
+	for _, n in ipairs({"Story", "Defs", "Raid", "BossRush", "ElemRush", "WorldBoss", "Tavern", "Ramen", "Pets", "Meta", "Guild", "TokenShop", "SkillTree", "Balance", "Crests", "Equip", "Arena"}) do GM[n] = mod("Shared", n) end
+	GM.BannerUI = mod("Client", "BannerUI")
+	local function now() return math.floor(workspace:GetServerTimeNow()) end
+
+	-- the whole save arrives in one "Data" event; the game's own copy is read once at load
+	local D = {}
+	do
+		local UIm = mod("Client", "UI")
+		if UIm and getupvalues then
+			pcall(function() for _, x in pairs(getupvalues(UIm.OnData)) do if type(x) == "table" and type(rawget(x, "gems")) == "number" and type(rawget(x, "owned")) == "table" then D = x end end end)
+		end
+		local ev = R:FindFirstChild("Data")
+		if ev then conn(ev.OnClientEvent, function(p) if type(p) == "table" then D = p end end) end
+	end
+	local function owned() local t = {} for k in pairs(D.owned or {}) do t[#t + 1] = k end return t end
+	local function char(k) return GM.Defs and GM.Defs.Chars and GM.Defs.Chars[k] end
+	local function rarity(k) local c = char(k) return c and c.rarity or 0 end
+	local function power() return LP:GetAttribute("Power") or 0 end
+	local function nameOf(k) local c = char(k) return c and c.name or tostring(k) end
+
+	----------------------------------------------------------------- session log (every spend is counted)
+	local SES = { gems0 = nil, spent = 0, summons = 0, revives = 0, losses = 0, restUntil = 0, log = {} }
+	local function note(t) table.insert(SES.log, 1, os.date("%H:%M ") .. t) if #SES.log > 8 then table.remove(SES.log) end end
+	local function canSpend(cost) -- gem reserve + the shared cap for every auto-spender
+		if (D.gems or 0) - cost < S.GemReserve then return false end
+		if S.GemCap > 0 and SES.spent + cost > S.GemCap then return false end
+		return true
+	end
+
+	----------------------------------------------------------------- battle state
+	local B = { mode = "infinite", st = nil, since = os.clock(), rushBosses = 0, busy = false, last = {} }
+	local MODE_KEYS = {"story", "raid", "gboss", "erush", "duel", "rush", "dg", "arena", "wb", "sb", "secret"}
+	local function modeOf(p)
+		if type(p) ~= "table" then return "infinite" end
+		for _, k in ipairs(MODE_KEYS) do if p[k] then return k end end
+		return "infinite"
+	end
+	local LEAVE = { rushend = "BossRush", raidend = "Raid", erushend = "Elem", arenaend = "Arena", dgend = "Dungeon" }
+	local handlers = {}
+	do
+		local ev = R:FindFirstChild("Battle")
+		if ev then conn(ev.OnClientEvent, function(k, p)
+			if k == "state" then
+				local m = modeOf(p)
+				if m ~= B.mode then B.since = os.clock() if m == "rush" then B.rushBosses = 0 end end
+				B.mode, B.st = m, p
+			elseif LEAVE[k] then
+				local r = LEAVE[k] == "BossRush" and "Rush" or LEAVE[k]
+				task.delay(2.5, function() call(r, "leave") end) -- skip the result screen
+			end
+			local h = handlers[k]
+			if h then task.spawn(pcall, h, p) end
+		end) end
+	end
+	local function idle() return B.mode == "infinite" and not B.busy end
+
+	----------------------------------------------------------------- game settings the script can switch (same as the game's settings menu)
+	local function opt(key, val) fire("Setting", "opt", {key, val}) if type(D.opts) == "table" then D.opts[key] = val end end
+	local function speedOptions()
+		local mx = tonumber(M(GM.Defs, "MaxSpeed", D)) or 1
+		local t = {"Fastest unlocked"} for i = 1, math.max(1, math.floor(mx)) do t[#t + 1] = i .. "x" end
+		return t
+	end
+	local function applySpeed()
+		local mx = tonumber(M(GM.Defs, "MaxSpeed", D)) or 1
+		local want = S.SpeedPick == "Fastest unlocked" and mx or (tonumber(S.SpeedPick:match("%d+")) or 1)
+		want = math.clamp(want, 1, mx) -- never above what the account has unlocked
+		if D.speed ~= want then fire("Setting", "speed", want) end
+	end
+
+	----------------------------------------------------------------- mode queue
+	local Q = {} -- name -> {ready = fn, start = fn}
+	local qNext = {} -- name -> earliest retry time after a refusal
+	local function refuse(n, secs) qNext[n] = os.clock() + (secs or 60) end
+	local function storyDiffOptions() local t = {"Auto"} for _, d in ipairs(GM.Story and GM.Story.Diffs or {}) do t[#t + 1] = d.name end return t end
+	local function diffIndex(name, list) for i, d in ipairs(list or {}) do if d.name == name then return i end end return 1 end
+
+	Q.Story = {
+		on = function() return S.Story ~= "Off" end,
+		ready = function()
+			if os.clock() < SES.restUntil then return false end
+			return true
+		end,
+		start = function()
+			local St = GM.Story
+			if not St then return false end
+			local di, stage
+			if S.Story == "Progress" then
+				if S.StoryDiff == "Auto" then di, stage = M(St, "Continue", D)
+				else di = diffIndex(S.StoryDiff, St.Diffs) stage = M(St, "Next", M(St, "Prog", D, di)) end
+			else
+				di = S.StoryDiff == "Auto" and 1 or diffIndex(S.StoryDiff, St.Diffs)
+				stage = S.StoryStage
+			end
+			di, stage = tonumber(di) or 1, tonumber(stage) or 1
+			local rec = tonumber(M(St, "RecPower", stage, di)) or 0
+			if rec > 0 and power() < rec * S.PowerGate / 100 then refuse("Story", 120) B.last.Story = "power gate: need " .. math.floor(rec * S.PowerGate / 100) return false end
+			local auto = S.Story == "Repeat" and "repeat" or true
+			if D.storyAuto ~= auto then fire("Setting", "storyAuto", auto) D.storyAuto = auto end
+			local id = St.Diffs and St.Diffs[di] and St.Diffs[di].id or di
+			local res = call("Story", "start", stage, id)
+			B.last.Story = (ok(res) and "started " or "refused ") .. "stage " .. stage .. ((res and res.msg) and (" · " .. tostring(res.msg)) or "")
+			return ok(res)
+		end,
+	}
+	Q.Raid = {
+		on = function() return S.Raid end,
+		ready = function() return true end,
+		start = function()
+			local Rd = GM.Raid
+			if not Rd then return false end
+			local boss = S.RaidBoss
+			if boss == "First unlocked" or not (Rd.Bosses and Rd.Bosses[boss]) then boss = Rd.List and Rd.List[1] or Rd.BossKey end
+			local di = diffIndex(S.RaidDiff, Rd.Diffs)
+			local rec = Rd.Diffs and Rd.Diffs[di] and Rd.Diffs[di].rec or 0
+			if rec > 0 and power() < rec * S.PowerGate / 100 then refuse("Raid", 300) B.last.Raid = "power gate" return false end
+			local res = call("Raid", "create", di, boss)
+			if ok(res) then task.wait(0.5) res = call("Raid", "start") end
+			B.last.Raid = ok(res) and "started" or ("refused · " .. tostring(res and res.msg or "?"))
+			return ok(res)
+		end,
+	}
+	Q.BossRush = {
+		on = function() return S.Rush end,
+		ready = function() return (tonumber(M(GM.BossRush, "RestLeft", D.rushClearAt, now())) or 0) <= 0 end,
+		start = function()
+			local list = GM.BossRush and GM.BossRush.Rushes or {}
+			local id = list[1] and list[1].id
+			for _, r in ipairs(list) do if r.name == S.RushPick or r.id == S.RushPick then id = r.id end end
+			if not id then return false end
+			local res = call("Rush", "start", id)
+			B.last.BossRush = ok(res) and "started" or ("refused · " .. tostring(res and res.msg or "?"))
+			return ok(res)
+		end,
+	}
+	Q.ElemRush = {
+		on = function() return S.Elem end,
+		ready = function() return true end,
+		start = function()
+			local E = GM.ElemRush
+			if not E then return false end
+			local key
+			for k, b in pairs(E.Bosses or {}) do
+				local bk = type(b) == "table" and (b.key or b.id) or k
+				if S.ElemBoss == "Any" or S.ElemBoss == (type(b) == "table" and b.name) or S.ElemBoss == bk then key = key or bk end
+			end
+			if not key then return false end
+			local res = call("Elem", "start", key)
+			B.last.ElemRush = ok(res) and "started" or ("refused · " .. tostring(res and res.msg or "?"))
+			return ok(res)
+		end,
+	}
+	Q.WorldBoss = {
+		on = function() return S.WB end,
+		ready = function() return M(GM.WorldBoss, "Up", now()) == true end,
+		start = function()
+			local res = call("WorldBoss", "fight")
+			B.last.WorldBoss = ok(res) and "joined" or ("refused · " .. tostring(res and res.msg or "?"))
+			return ok(res)
+		end,
+	}
+	Q.GuildBoss = {
+		on = function() return S.GBoss end,
+		ready = function() return type(D.guild) == "string" and D.guild ~= "" end,
+		start = function()
+			local res = call("Guild", "bossstart")
+			B.last.GuildBoss = ok(res) and "started" or ("refused · " .. tostring(res and res.msg or "?"))
+			return ok(res)
+		end,
+	}
+	Q.Arena = {
+		on = function() return S.Arena end,
+		ready = function() return true end,
+		start = function()
+			local res = call("Arena", "find")
+			if not (ok(res) and type(res.list) == "table") then B.last.Arena = "no fights left" return false end
+			if (tonumber(res.left) or 1) <= 0 then B.last.Arena = "no fights left" return false end
+			local best, bp
+			for _, o in ipairs(res.list) do
+				local p = tonumber(o.power) or math.huge
+				if p <= power() * S.ArenaMax / 100 and (not bp or p < bp) then best, bp = o, p end
+			end
+			if not best then B.last.Arena = "every opponent is too strong" return false end
+			local r2 = call("Arena", "fight", best.userId)
+			B.last.Arena = ok(r2) and ("fighting " .. tostring(best.name or best.userId)) or ("refused · " .. tostring(r2 and r2.msg or "?"))
+			return ok(r2)
+		end,
+	}
+	Q.Dungeon = {
+		on = function() return S.Dungeon end,
+		ready = function() return true end,
+		start = function()
+			local res = call("Dungeon", "solo", S.DungeonDiff)
+			if ok(res) then task.wait(0.5) res = call("Dungeon", "begin", nil) end
+			B.last.Dungeon = ok(res) and "started" or ("refused · " .. tostring(res and res.msg or "?"))
+			return ok(res)
+		end,
+	}
+	local function order() local t = {} for n in (S.Order .. ","):gmatch("%s*([^,]-)%s*,") do if Q[n] then t[#t + 1] = n end end return t end
+	loop(3, function()
+		if not S.Queue or not idle() or not D.owned then return end
+		if os.clock() - B.since < 4 then return end -- let the result screen settle first
+		for _, n in ipairs(order()) do
+			local q = Q[n]
+			if q.on() and os.clock() >= (qNext[n] or 0) and q.ready() then
+				B.busy = true
+				local started = false
+				pcall(function() started = q.start() end)
+				B.busy = false
+				if started then note(n .. " started") B.since = os.clock() refuse(n, 20) return end
+				refuse(n, n == "WorldBoss" and 30 or 180) -- refused: try the next mode, come back later
+			end
+		end
+	end)
+
+	-- results and choices inside modes
+	handlers.rushwin = function() -- a boss down: keep going or bank the pile
+		B.rushBosses = B.rushBosses + 1
+		task.wait(1.2)
+		if not S.Rush then return end
+		if S.RushBank > 0 and B.rushBosses >= S.RushBank then call("Rush", "quit") note("Boss rush banked after " .. B.rushBosses)
+		else call("Rush", "continue") end
+	end
+	handlers.storyend = function(p)
+		local won = type(p) == "table" and (p.win or p.won or p.ok or p.cleared)
+		if won then SES.losses = 0 return end
+		SES.losses = SES.losses + 1
+		if S.RestAfter > 0 and SES.losses >= S.RestAfter then
+			SES.restUntil = os.clock() + S.RestMins * 60 SES.losses = 0
+			note("Resting " .. S.RestMins .. " min after " .. S.RestAfter .. " losses")
+			return
+		end
+		if S.Retry and S.Story ~= "Off" then task.wait(2) call("Story", "retry") end
+	end
+	handlers.defeat = handlers.storyend
+	handlers.dgchoice = function(p) -- floor reward: take the highest tier
+		if not S.Dungeon or type(p) ~= "table" or type(p.options) ~= "table" then return end
+		local bi, bt = 1, -1
+		for i, o in ipairs(p.options) do local t = tonumber(o.tier) or 0 if t > bt then bi, bt = i, t end end
+		task.wait(0.8) call("Dungeon", "pick", bi)
+	end
+	handlers.gbossend = function() if S.GBoss then task.wait(2) call("Guild", "bossclaim") end end
+	handlers.rvoffer = function() -- revive tokens: reserve + per-session limit
+		if not S.Revive then return end
+		if (D.reviveTokens or 0) <= S.ReviveKeep or SES.revives >= S.ReviveMax then return end
+		task.wait(0.6)
+		if ok(call("Revive", "token")) then SES.revives = SES.revives + 1 note("Used a revive token") end
+	end
+	handlers.gearready = function(p) if S.GearAb and type(p) == "table" and p.on then fire("GearAbility", p.id, p.item) end end
+	handlers.secret = function() -- a secret boss shows up
+		if not S.SecretFight then return end
+		if S.SecretPower then
+			local rec = GM.Raid and GM.Raid.Secret and tonumber(GM.Raid.Secret.rec) or 0
+			if rec > 0 and power() < rec then note("Secret boss skipped: power too low") return end
+		end
+		task.wait(1) if ok(call("Secret", "fight")) then note("Fighting the secret boss") end
+	end
+
+	----------------------------------------------------------------- summoning (gems only: paid summons are never touched)
+	local function bannerOptions()
+		local t = {"Standard"}
+		local t0 = now()
+		for _, b in ipairs(GM.Defs and GM.Defs.Banners or {}) do if M(GM.Defs, "BannerLive", b, t0) then t[#t + 1] = b.name end end
+		return t
+	end
+	local function tierOptions() local t = {"Normal"} for _, v in ipairs(GM.Defs and GM.Defs.SummonTiers or {}) do if v.cost then t[#t + 1] = v.name end end return t end
+	local function wantList() local t = {} for w in (S.Want .. ","):gmatch("%s*([^,]-)%s*,") do if w ~= "" then t[#t + 1] = w:lower() end end return t end
+	local function wantDone()
+		local w = wantList()
+		if #w == 0 then return false end
+		for _, n in ipairs(w) do
+			local have = false
+			for k in pairs(D.owned or {}) do if k:lower() == n or nameOf(k):lower() == n then have = true end end
+			if not have then return false end
+		end
+		return true
+	end
+	local function rollArgs()
+		local bannerId, tier
+		for _, b in ipairs(GM.Defs and GM.Defs.Banners or {}) do if b.name == S.Banner then bannerId = b.id end end
+		for _, v in ipairs(GM.Defs and GM.Defs.SummonTiers or {}) do if v.name == S.Tier then tier = v end end
+		local featured = not bannerId and M(GM.BannerUI, "FeaturedNow") or nil
+		return bannerId, featured, tier
+	end
+	loop(2.5, function()
+		if not D.owned then return end
+		if S.FreeSummon and (tonumber(M(GM.Defs, "FreeLeft", D, now())) or 1) <= 0 then
+			local bannerId, featured = rollArgs()
+			if ok(call("Roll", 10, bannerId, "free", featured, nil)) then note("Free summon used") end
+		end
+		if not S.Summon then return end
+		if S.SummonMax > 0 and SES.summons >= S.SummonMax then return end
+		if wantDone() then return end
+		local bannerId, featured, tier = rollArgs()
+		local n = S.Batch
+		local cost = tonumber(M(GM.Defs, "SummonCost", D, n, nil, tier)) or math.huge
+		if not canSpend(cost) then return end
+		local before = {} for k in pairs(D.owned or {}) do before[k] = true end
+		local res = call("Roll", n, bannerId, nil, featured, tier and tier.id or nil)
+		if not ok(res) then return end
+		SES.spent, SES.summons = SES.spent + cost, SES.summons + n
+		task.wait(1)
+		for k in pairs(D.owned or {}) do
+			if not before[k] then
+				note("New: " .. nameOf(k))
+				if S.StopMythic and rarity(k) >= 4 then S.Summon = false FEAT.save() FUI.repaintAll() note("Stopped: new mythic " .. nameOf(k)) end
+			end
+		end
+	end)
+
+	----------------------------------------------------------------- heroes
+	local function heroPower(k)
+		local lv = tonumber(D.lv and D.lv[k]) or 1
+		local evo = D.evo and D.evo[k] == true
+		local atk, hp = M(GM.Defs, "Stats", k, lv, evo)
+		return (tonumber(atk) or 0) * 8 + (tonumber(hp) or 0) * 0.4
+	end
+	local function roleOf(k) return tostring(M(GM.Defs, "Role", k) or "balanced") end
+	local function bestTeam()
+		local list = {}
+		local cap = 0
+		for _, k in ipairs(owned()) do
+			local lv = tonumber(D.lv and D.lv[k]) or 1
+			cap = math.max(cap, lv)
+			list[#list + 1] = {k = k, p = heroPower(k), role = roleOf(k), lv = lv}
+		end
+		-- new pulls only join once they're levelled enough (0 = straight away)
+		if S.SwapLevel > 0 then
+			local keep = {}
+			for _, e in ipairs(list) do if e.lv >= cap * S.SwapLevel / 100 or table.find(D.team or {}, e.k) then keep[#keep + 1] = e end end
+			list = keep
+		end
+		table.sort(list, function(a, b) return a.p > b.p end)
+		local team = {}
+		local function take(pred, n) for _, e in ipairs(list) do if #team < 4 and n > 0 and not table.find(team, e.k) and pred(e) then team[#team + 1] = e.k n -= 1 end end end
+		if S.TeamMode:find("Meta") then
+			take(function(e) return e.role == "tank" or e.role == "balanced" end, 2)
+			take(function(e) return e.role == "healer" or e.role == "support" end, 1)
+			take(function(e) return e.role == "dps" end, 1)
+		end
+		take(function() return true end, 4)
+		return team
+	end
+	local function sameTeam(a, b) if #a ~= #b then return false end for _, k in ipairs(a) do if not table.find(b, k) then return false end end return true end
+	loop(20, function()
+		if not (S.BestTeam and D.owned) or not idle() then return end
+		local t = bestTeam()
+		if #t > 0 and not sameTeam(t, D.team or {}) then
+			fire("SetTeam", t)
+			note("Team: " .. table.concat((function() local n = {} for _, k in ipairs(t) do n[#n + 1] = nameOf(k) end return n end)(), ", "))
+		end
+	end)
+	local function levelTargets()
+		if S.LevelWho == "Team" then return table.clone(D.team or {}) end
+		return owned()
+	end
+	loop(4, function()
+		if not D.owned then return end
+		-- awaken / medals / dupes
+		for _, k in ipairs(levelTargets()) do
+			if S.Awaken and M(GM.Defs, "CanAwaken", D, k) == true then
+				local req = M(GM.Defs, "AwakenReq", k)
+				local gems = type(req) == "table" and tonumber(req.gems) or 0
+				if canSpend(gems) and ok(call("Evolve", k)) then SES.spent += gems note("Awakened " .. nameOf(k)) task.wait(1) end
+			end
+			if S.Medals and not (D.evo and D.evo[k]) then
+				local req = M(GM.Defs, "AwakenReq", k)
+				if type(req) == "table" and req.medal and (D.medals and D.medals[k] or 0) < req.medal then
+					local cost = tonumber(M(GM.Defs, "MedalCraftCost", k)) or math.huge
+					if (D.ore or 0) - cost >= S.OreKeep and ok(call("Evolve", k, "craftmedal")) then note("Crafted a medal for " .. nameOf(k)) task.wait(0.6) end
+				end
+			end
+		end
+		if S.Dupes then for k, n in pairs(D.dupes or {}) do if (tonumber(n) or 0) > 0 and ok(call("Level", "dupe", k)) then note("Applied a duplicate to " .. nameOf(k)) task.wait(0.6) end end end
+		-- xp scrolls
+		if not S.AutoLevel then return end
+		local list = levelTargets()
+		table.sort(list, function(a, b)
+			local la, lb = tonumber(D.lv and D.lv[a]) or 1, tonumber(D.lv and D.lv[b]) or 1
+			if S.LevelOrder == "Lowest first" then return la < lb end
+			return la > lb
+		end)
+		for _, k in ipairs(list) do
+			local lv, cap = M(GM.Defs, "LevelOf", D, k)
+			lv, cap = tonumber(lv) or 1, tonumber(cap) or 60
+			local goal = S.TargetLevel > 0 and math.min(S.TargetLevel, cap) or cap
+			if lv < goal then
+				for _, sid in ipairs({"s", "m", "l"}) do
+					local have = tonumber(D.scrolls and D.scrolls[sid]) or 0
+					if have > S.ScrollKeep then
+						if ok(call("Level", "scroll", k, sid, 1)) then return end -- one scroll per tick: levels re-read before the next
+					end
+				end
+			end
+		end
+	end)
+	loop(15, function() -- bond focus + skill points
+		if not D.owned then return end
+		if S.Bond then
+			local low, lk
+			for _, k in ipairs(D.team or {}) do local b = tonumber(D.bond and D.bond[k]) or 0 if not low or b < low then low, lk = b, k end end
+			if lk and D.bondFocus ~= lk then call("Bond", "focus", lk) D.bondFocus = lk end
+		end
+		if S.Skill and GM.SkillTree then
+			for _, k in ipairs(D.team or {}) do
+				if (tonumber(M(GM.SkillTree, "Free", D, k)) or 0) > 0 then
+					local tree = M(GM.SkillTree, "TreeOf", k)
+					if type(tree) == "table" then
+						local mine = type(D.skill) == "table" and D.skill[k] or {}
+						local ord = {}
+						for b = 1, #tree do ord[#ord + 1] = b end
+						if S.SkillPath == "Balanced" then table.sort(ord, function(a, b2) return (tonumber(mine[a]) or 0) < (tonumber(mine[b2]) or 0) end) end
+						for _, b in ipairs(ord) do
+							local cur = tonumber(type(mine) == "table" and mine[b]) or 0
+							local nodes = tree[b] and tree[b].nodes or {}
+							if cur < #nodes and ok(call("Skill", "spend", k, b, {b = b, i = math.min(cur + 1, #nodes)})) then note("Skill point: " .. nameOf(k)) break end
+						end
+					end
+				end
+			end
+		end
+	end)
+
+	----------------------------------------------------------------- gear + crests
+	local function gearList()
+		local t = {}
+		for id, g in pairs(D.gear or {}) do if type(g) == "table" then t[#t + 1] = {id = id, g = g, r = tonumber(g.r) or 1, l = tonumber(g.l) or 0, worn = M(GM.Meta, "Wearer", D, id)} end end
+		return t
+	end
+	loop(8, function()
+		if not D.owned then return end
+		if S.EquipGear and idle() then -- best two pieces on the four fielded heroes only
+			local free = {}
+			for _, e in ipairs(gearList()) do if not e.worn or table.find(D.team or {}, e.worn) then free[#free + 1] = e end end
+			table.sort(free, function(a, b) if a.r ~= b.r then return a.r > b.r end return a.l > b.l end)
+			local used = {}
+			for _, k in ipairs(D.team or {}) do
+				local cur = D.equip and D.equip[k] or {}
+				for slot = 1, (GM.Meta and GM.Meta.GearSlots or 2) do
+					local pick
+					for _, e in ipairs(free) do if not used[e.id] and (not e.worn or e.worn == k) then pick = e break end end
+					if pick then
+						used[pick.id] = true
+						if cur[slot] ~= pick.id then call("Gear", "equip", k, slot, pick.id) task.wait(0.4) end
+					end
+				end
+			end
+		end
+		if S.UpgradeGear then
+			for _, e in ipairs(gearList()) do
+				if e.worn and e.r >= S.UpgradeMin and e.l < (GM.Meta and GM.Meta.GearMaxLevel or 5) then
+					local cost = tonumber(M(GM.Meta, "UpgradeCost", e.g)) or math.huge
+					if (D.ore or 0) - cost >= S.OreKeep and ok(call("Gear", "upgrade", e.id)) then note("Upgraded gear") return end
+				end
+			end
+		end
+		if S.Reforge then
+			for _, e in ipairs(gearList()) do
+				if e.worn and (tonumber(e.g.q or e.g.grade or 0) or 0) < S.ReforgeTier then
+					if ok(call("Gear", "autoreforge", {e.id, S.ReforgeTier})) then note("Reforging gear") return end
+				end
+			end
+		end
+		if S.Salvage then -- spare gear only: never worn, never above the rarity you set
+			local ids = {}
+			for _, e in ipairs(gearList()) do if not e.worn and e.r <= S.SalvageMax and e.l == 0 and not e.g.k then ids[#ids + 1] = e.id end end
+			if #ids > 0 and ok(call("Gear", "salvagemany", ids)) then note("Salvaged " .. #ids .. " gear") end
+		end
+		if S.Crests and (D.crestTokens or 0) > S.CrestKeep then
+			for _, k in ipairs(D.team or {}) do
+				local c = type(D.crests) == "table" and D.crests[k]
+				local r = type(c) == "table" and tonumber(c.r) or 0
+				if r < S.CrestRarity then if ok(call("Crest", "auto", {k, S.CrestRarity})) then note("Rolling crests: " .. nameOf(k)) return end end
+			end
+		end
+	end)
+
+	----------------------------------------------------------------- pets
+	loop(6, function()
+		if not D.owned then return end
+		if S.Hatch and (D.petEggs or 0) > S.EggKeep then
+			local n = math.min(S.HatchBatch, (D.petEggs or 0) - S.EggKeep)
+			if n > 0 and ok(call("Pet", "hatch", n)) then note("Hatched " .. n .. " egg" .. (n > 1 and "s" or "")) task.wait(1) end
+		end
+		if S.Beast and (D.beastEggs or 0) > 0 then if ok(call("Pet", "beast", 1)) then note("Hatched a beast egg") task.wait(1) end end
+		local bag = type(D.petBag) == "table" and D.petBag or {}
+		if S.EquipPet and #bag > 0 then
+			local list = {}
+			for i, p in ipairs(bag) do list[#list + 1] = {id = p.id or i, key = p.k or p.key} end
+			local best = M(GM.Pets, "Best", list)
+			if best and D.petId ~= best then call("Pet", "equip", best) note("Equipped the best pet") end
+		end
+		if S.Fuse then -- feed spare copies of a species into its best copy (shiny copies kept)
+			for i in ipairs(bag) do
+				local fod = M(GM.Pets, "Fodder", D, i)
+				if type(fod) == "table" then
+					for _, j in ipairs(fod) do
+						local p = bag[j]
+						if p and not (S.KeepShiny and p.sh) and (p.id or j) ~= D.petId and ok(call("Pet", "fuse", i, j)) then note("Fused a pet") return end
+					end
+				end
+			end
+		end
+		if S.SellPets then -- keep N copies per species, never the equipped or shiny ones
+			local seen, sell = {}, {}
+			local sorted = {}
+			for i, p in ipairs(bag) do sorted[#sorted + 1] = {i = i, p = p} end
+			table.sort(sorted, function(a, b) return (tonumber(a.p.st) or 0) > (tonumber(b.p.st) or 0) end)
+			for _, e in ipairs(sorted) do
+				local k = e.p.k or e.p.key
+				seen[k] = (seen[k] or 0) + 1
+				if seen[k] > S.KeepPets and not (S.KeepShiny and e.p.sh) and (e.p.id or e.i) ~= D.petId then sell[#sell + 1] = e.i end
+			end
+			if #sell > 0 and ok(call("Pet", "sellmany", sell)) then note("Sold " .. #sell .. " spare pets") end
+		end
+	end)
+
+	----------------------------------------------------------------- ramen
+	local function mealOptions() local t = {} for _, m in ipairs(GM.Ramen and GM.Ramen.Meals or {}) do t[#t + 1] = m.name end if #t == 0 then t[1] = "(none yet)" end return t end
+	local function mealId() for _, m in ipairs(GM.Ramen and GM.Ramen.Meals or {}) do if m.name == S.Meal then return m.id end end end
+	loop(10, function()
+		if not D.owned then return end
+		local id = mealId()
+		if not id then return end
+		local have = tonumber(M(GM.Ramen, "Food", D, id)) or 0
+		if S.Cook and have < S.MealKeep then
+			local n = math.min(tonumber(M(GM.Ramen, "MaxCook", D, id)) or 0, S.MealKeep - have)
+			if n > 0 and ok(call("Ramen", "cook", id, n)) then note("Cooked " .. n .. "× " .. S.Meal) end
+		end
+		if S.Eat and have > 0 and not M(GM.Ramen, "Meal", D, now()) then
+			if ok(call("Ramen", "eat", id, false)) then note("Ate " .. S.Meal) end
+		end
+	end)
+
+	----------------------------------------------------------------- guild + tavern
+	local function inGuild() return type(D.guild) == "string" and D.guild ~= "" end
+	local function csv(s) local t = {} for w in (s .. ","):gmatch("%s*([^,]-)%s*,") do if w ~= "" then t[w] = true end end return t end
+	local guildDay = -1
+	loop(30, function()
+		if not D.owned then return end
+		if S.JoinGuild and not inGuild() then
+			if S.GuildId ~= "" then call("Guild", "join", S.GuildId)
+			else
+				local res = call("Guild", "browse")
+				for _, g in ipairs(type(res) == "table" and (res.list or res.guilds) or {}) do
+					if g.id and (g.open ~= false) and ok(call("Guild", "join", g.id)) then note("Joined a guild") break end
+				end
+			end
+		end
+		if not inGuild() then return end
+		local today = now() // 86400
+		if S.GuildDaily and guildDay ~= today then
+			guildDay = today
+			call("Guild", "checkin")
+			if S.Donate > 0 and canSpend(S.Donate) and ok(call("Guild", "donate", S.Donate)) then SES.spent += S.Donate note("Donated " .. S.Donate .. " gems") end
+		end
+		if S.GuildClaims then
+			call("Guild", "claim")
+			for _, q in ipairs(GM.Guild and GM.Guild.Quests or {}) do call("Guild", "quest", q.id) end
+			for _, m in ipairs(GM.Guild and GM.Guild.Milestones or {}) do call("Guild", "milestone", m.id) end
+			call("Guild", "bossclaim")
+		end
+		if S.GuildShop and GM.TokenShop then
+			local want = csv(S.GuildShopItems)
+			local shop = GM.TokenShop.Shops and GM.TokenShop.Shops.guild
+			for _, it in ipairs(shop and shop.items or {}) do
+				if want[it.id] and (tonumber(M(GM.TokenShop, "Coins", D, "guild")) or 0) - (tonumber(it.price) or 0) >= S.TokenKeep then call("TokenShop", "buy", "guild", it.id) end
+			end
+		end
+	end)
+	loop(20, function() -- tavern: collect finished parties, send eligible ones
+		if not (S.Tavern and D.owned and GM.Tavern) then return end
+		local Tv = GM.Tavern
+		local t0 = M(Tv, "Now") or now()
+		for _, r in ipairs(M(Tv, "Runs", D, t0) or {}) do
+			if type(r) == "table" and (tonumber(r.left) or 1) <= 0 then if ok(call("Tavern", "collect", r.slot)) then note("Tavern party back") end end
+		end
+		local day, re, done = M(Tv, "Today", D, t0)
+		local board = M(Tv, "Board", LP.UserId, day, re)
+		if type(board) ~= "table" then return end
+		local busy = {}
+		for _, k in ipairs(owned()) do if M(Tv, "IsAway", D, k, t0) then busy[k] = true end end
+		if S.ProtectTeam then for _, k in ipairs(D.team or {}) do busy[k] = true end end
+		for i, ms in ipairs(board) do
+			local idx = ms.idx or i
+			local sent = type(done) == "table" and table.find(done, idx)
+			local hours = tonumber(ms.hours or ms.h) or 0
+			if not sent and (hours == 0 or hours <= S.TavernMax) then
+				local party = {}
+				for _, rq in ipairs(ms.reqs or {}) do
+					local need = tonumber(rq.n) or 1
+					for _, k in ipairs(owned()) do
+						if need > 0 and #party < (ms.size or 4) and not busy[k] and not table.find(party, k) and M(Tv, "Fits", rq, k) then party[#party + 1] = k need -= 1 end
+					end
+				end
+				for _, k in ipairs(owned()) do if #party < (ms.size or 4) and not busy[k] and not table.find(party, k) then party[#party + 1] = k end end
+				local met = M(Tv, "Met", D, ms, party)
+				if type(met) == "table" and met.all and met.full then
+					if ok(call("Tavern", "send", idx, party)) then note("Tavern party sent") for _, k in ipairs(party) do busy[k] = true end end
+				end
+			end
+		end
+	end)
+
+	----------------------------------------------------------------- rewards
+	local codesDone = {}
+	loop(45, function()
+		if not D.owned then return end
+		if S.Claims then
+			local cl = M(GM.Meta, "Claimable", D) or {}
+			call("Claim", "all")
+			if cl.daily ~= false then call("Claim", "daily") end
+			call("Claim", "offline")
+			call("Claim", "bonus")
+			call("Claim", "group")
+			for _, m in ipairs(type(cl.missions) == "table" and cl.missions or {}) do if type(m) == "table" and m.id then call("Claim", "mission", m.id) end end
+			for _, m in ipairs(type(cl.milestones) == "table" and cl.milestones or {}) do if type(m) == "table" and m.id then call("Claim", "milestone", m.id) end end
+		end
+		if S.LootBags then
+			if (D.lootBags or 0) > 0 then call("Guild", "openbag") end
+			if (D.wbBags or 0) > 0 then call("WorldBoss", "openbag") end
+		end
+		for c in (S.Codes .. ","):gmatch("%s*([^,]-)%s*,") do
+			if c ~= "" and not codesDone[c] then codesDone[c] = true local r = call("Code", c) note("Code " .. c .. ": " .. (ok(r) and "redeemed" or tostring(r and r.msg or "failed"))) end
+		end
+		if S.ArenaShop and GM.TokenShop then
+			local want = csv(S.ArenaShopItems)
+			local shop = GM.TokenShop.Shops and GM.TokenShop.Shops.arena
+			for _, it in ipairs(shop and shop.items or {}) do if want[it.id] then call("TokenShop", "buy", "arena", it.id) end end
+		end
+		if S.Gifts then for _, gt in ipairs(type(D.giftTokens) == "table" and D.giftTokens or {}) do if type(gt) == "table" and gt.key then call("Gift", "voucher", gt.key) end end end
+		if S.Tutorial and (tonumber(D.tut) or 2) < 2 then call("Tutorial", "done") end
+	end)
+
+	----------------------------------------------------------------- the game's own switches, kept in sync with the script
+	local wrSet = false
+	loop(5, function()
+		if not D.opts then return end
+		if S.AutoSpecials and D.auto ~= true then fire("Setting", "auto", true) D.auto = true end
+		if S.SpeedPick ~= "Off" then applySpeed() end
+		local wr = math.floor(S.WaveReset)
+		if (wr > 0 or wrSet) and (tonumber(D.opts.waveReset) or 0) ~= wr then opt("waveReset", wr) wrSet = wr > 0 end -- 0 leaves your own in-game setting alone
+		if S.LowFx and (tonumber(D.opts.fx) or 2) ~= 0 then opt("fx", 0) end
+		if S.SkipAnim and D.opts.skipSummon ~= true then opt("skipSummon", true) end
+		if S.SecretFight and D.opts.sbAuto ~= true and not S.SecretPower then opt("sbAuto", true) end
+		if S.Rush and S.RushBank == 0 and D.opts.rushAuto ~= true then opt("rushAuto", true) end
+	end)
+
+	----------------------------------------------------------------- hooks used by the Misc tab
+	FEAT.onIdle = function() fire("Afk") end -- Anti AFK also tells the game you are still here
+	FEAT.stopAll = function()
+		local keep = { Panel = true, Notify = true, ReloadTP = true, KeepShiny = true, ProtectTeam = true, StopMythic = true, SecretPower = true, Retry = true, AutoReconnect = true, No3D = true }
+		for k, v in pairs(S) do if type(v) == "boolean" and not keep[k] then S[k] = false end end
+		S.Story = "Off"
+		FEAT.save()
+		FUI.repaintAll()
+		notify("TheRichHUB", "Every auto feature is off.")
+	end
+
+	----------------------------------------------------------------- menu (TheRich components)
+	local function section(title, desc) return createCollapsible(sf, title, desc).body end
+	local b
+
+	-- PLAY
+	b = section("Play", "Battle, mode queue, story and defeats")
+	FUI.section(b, "Battle")
+	FUI.toggle(b, "Auto Specials", "AutoSpecials", "Turns on the game's own auto specials.")
+	FUI.choice(b, "Battle Speed", "SpeedPick", (function() local t = speedOptions() table.insert(t, "Off") return t end)(), "Never above what your account has unlocked.")
+	FUI.toggle(b, "Auto Gear Abilities", "GearAb", "Taps gear abilities the moment they're ready.")
+	FUI.toggle(b, "Reduce Battle Effects", "LowFx", "Sets the game's effects to the lowest level.")
+	FUI.stepper(b, "Wave Reset Farm (0 = off)", "WaveReset", 0, 500, 5, "The game's own wave reset: infinite mode goes back after this wave.")
+	FUI.section(b, "Mode queue")
+	FUI.toggle(b, "Run the Mode Queue", "Queue", "Starts every enabled mode below and in Bosses, in the order you set, whenever you're idle in infinite.")
+	FUI.input(b, "Order", "Order", "WorldBoss,GuildBoss,...", "Names: WorldBoss, GuildBoss, BossRush, Raid, ElemRush, Arena, Dungeon, Story", function(t) return #t > 2 end,
+		function(t) notify("Queue", "Order: " .. t) end)
+	FUI.section(b, "Story")
+	FUI.choice(b, "Auto Story", "Story", {"Off", "Progress", "Repeat"}, "Progress = next unbeaten stage, map after map. Repeat = farm one stage.")
+	FUI.choice(b, "Difficulty", "StoryDiff", storyDiffOptions(), "Auto moves to the next difficulty once one is beaten.")
+	FUI.stepper(b, "Repeat Stage", "StoryStage", 1, (GM.Story and GM.Story.Count) or 65, 1)
+	FUI.stepper(b, "Power Gate (%)", "PowerGate", 0, 150, 5, "Only starts a stage, raid or boss once your power reaches this % of the recommended power.")
+	FUI.section(b, "Defeats")
+	FUI.toggle(b, "Retry on Defeat", "Retry")
+	FUI.stepper(b, "Rest After Losses in a Row (0 = never)", "RestAfter", 0, 10, 1)
+	FUI.stepper(b, "Rest For (minutes)", "RestMins", 1, 60, 1)
+	FUI.toggle(b, "Use Revive Tokens", "Revive", "Only when a revive is offered.")
+	FUI.stepper(b, "Keep Revive Tokens", "ReviveKeep", 0, 50, 1)
+	FUI.stepper(b, "Revives per Session", "ReviveMax", 1, 50, 1)
+
+	-- BOSSES
+	b = section("Bosses", "Raid, boss rush, world boss, arena, dungeon")
+	FUI.section(b, "Raid")
+	FUI.toggle(b, "Auto Solo Raid", "Raid", "Needs the mode queue on.")
+	FUI.choice(b, "Boss", "RaidBoss", (function() local t = {"First unlocked"} for _, k in ipairs(GM.Raid and GM.Raid.List or {}) do t[#t + 1] = k end return t end)())
+	FUI.choice(b, "Difficulty", "RaidDiff", (function() local t = {} for _, d in ipairs(GM.Raid and GM.Raid.Diffs or {}) do t[#t + 1] = d.name end if #t == 0 then t[1] = "NORMAL" end return t end)())
+	FUI.section(b, "Boss rush")
+	FUI.toggle(b, "Auto Boss Rush", "Rush", "Joins as soon as the cooldown ends.")
+	FUI.choice(b, "Rush", "RushPick", (function() local t = {"First"} for _, r in ipairs(GM.BossRush and GM.BossRush.Rushes or {}) do t[#t + 1] = r.name or r.id end return t end)())
+	FUI.stepper(b, "Bank After Boss (0 = never)", "RushBank", 0, 20, 1, "Takes the pile after this many bosses instead of risking it.")
+	FUI.section(b, "Elemental rush")
+	FUI.toggle(b, "Auto Elemental Rush", "Elem")
+	FUI.choice(b, "Boss", "ElemBoss", (function() local t = {"Any"} for k, bs in pairs(GM.ElemRush and GM.ElemRush.Bosses or {}) do t[#t + 1] = type(bs) == "table" and bs.name or tostring(k) end return t end)())
+	FUI.section(b, "Other bosses")
+	FUI.toggle(b, "Auto World Boss", "WB", "Fights it whenever it's up.")
+	FUI.toggle(b, "Auto Guild Boss", "GBoss", "Uses your daily tries and claims the loot.")
+	FUI.toggle(b, "Auto Fight Secret Bosses", "SecretFight")
+	FUI.toggle(b, "Secret Boss Power Check", "SecretPower", "Skips a secret boss stronger than your team.")
+	FUI.section(b, "PvP + dungeon")
+	FUI.toggle(b, "Auto Arena", "Arena", "Fights the weakest opponent offered.")
+	FUI.stepper(b, "Max Opponent Power (% of yours)", "ArenaMax", 50, 200, 5)
+	FUI.toggle(b, "Auto Dungeon (Solo)", "Dungeon", "Starts a solo run and takes the best floor reward.")
+	FUI.stepper(b, "Dungeon Difficulty", "DungeonDiff", 1, 5, 1)
+
+	-- SUMMON
+	b = section("Summon", "Gem summons with reserve and stop rules")
+	FUI.section(b, "Auto summon")
+	FUI.toggle(b, "Auto Summon", "Summon", "Gems only. Paid summons are never used.")
+	FUI.choice(b, "Banner", "Banner", bannerOptions())
+	FUI.choice(b, "Summon Tier", "Tier", tierOptions())
+	FUI.choice(b, "Batch", "Batch", {1, 10, 50})
+	FUI.stepper(b, "Keep at Least (gems)", "GemReserve", 0, 1000000, 1000)
+	FUI.stepper(b, "Summons per Session (0 = no limit)", "SummonMax", 0, 5000, 10)
+	FUI.toggle(b, "Stop After a New Mythic", "StopMythic")
+	FUI.input(b, "Stop When I Own", "Want", "names, comma separated", nil, nil, function(t) notify("Summon", t ~= "" and ("Stops once you own: " .. t) or "No stop list") end)
+	FUI.section(b, "Other")
+	FUI.toggle(b, "Auto Free Summon", "FreeSummon")
+	FUI.toggle(b, "Skip Summon Animation", "SkipAnim")
+	FUI.stepper(b, "Gem Cap for All Auto-Spenders (0 = none)", "GemCap", 0, 5000000, 5000, "Summons, awakening and guild donations all count towards it.")
+	local luckLabel = FUI.note(b, "…")
+
+	-- HEROES
+	b = section("Heroes", "Team, levels, awakening, bond and skills")
+	FUI.section(b, "Team")
+	FUI.toggle(b, "Auto Best Team", "BestTeam")
+	FUI.choice(b, "Team Style", "TeamMode", {"Meta (2 front, healer, damage)", "Strongest now"})
+	FUI.stepper(b, "New Pulls Join at Level % (0 = straight away)", "SwapLevel", 0, 100, 5)
+	FUI.section(b, "Levels")
+	FUI.toggle(b, "Auto Level With Scrolls", "AutoLevel")
+	FUI.choice(b, "Who", "LevelWho", {"Team", "All owned"})
+	FUI.choice(b, "Order", "LevelOrder", {"Lowest first", "Highest first"})
+	FUI.stepper(b, "Target Level (0 = max)", "TargetLevel", 0, 80, 1)
+	FUI.stepper(b, "Keep Scrolls of Each Size", "ScrollKeep", 0, 100, 1)
+	FUI.section(b, "Growth")
+	FUI.toggle(b, "Auto Awaken", "Awaken")
+	FUI.toggle(b, "Auto Craft Medals", "Medals", "Spends ore on medals heroes need to awaken.")
+	FUI.toggle(b, "Auto Apply Duplicates", "Dupes")
+	FUI.toggle(b, "Auto Bond Focus", "Bond", "Focuses bond xp on the team member with the lowest bond.")
+	FUI.toggle(b, "Auto Skill Points", "Skill")
+	FUI.choice(b, "Skill Path", "SkillPath", {"Branch 1 first", "Balanced"})
+
+	-- GEAR
+	b = section("Gear", "Equip, upgrade, reforge, salvage and crests")
+	FUI.section(b, "Equip + upgrade")
+	FUI.toggle(b, "Auto Equip Best Gear", "EquipGear", "Best two pieces on your four fielded heroes only.")
+	FUI.toggle(b, "Auto Upgrade Worn Gear", "UpgradeGear")
+	FUI.stepper(b, "Upgrade From Rarity", "UpgradeMin", 1, 6, 1, "1 = common and up.")
+	FUI.toggle(b, "Auto Reforge Worn Gear", "Reforge", "Uses the game's auto reforge up to the grade you pick.")
+	FUI.stepper(b, "Reforge Target Grade", "ReforgeTier", 1, 6, 1)
+	FUI.stepper(b, "Keep Ore", "OreKeep", 0, 100000, 100)
+	FUI.section(b, "Spare gear")
+	FUI.toggle(b, "Auto Salvage Spares", "Salvage", "Never touches worn, upgraded or locked gear.")
+	FUI.stepper(b, "Salvage Up to Rarity", "SalvageMax", 1, 6, 1, "1 = common only.")
+	FUI.section(b, "Crests")
+	FUI.toggle(b, "Auto Roll Crests", "Crests", "The game's auto roll on each team member until the rarity you pick.")
+	FUI.stepper(b, "Target Crest Rarity", "CrestRarity", 1, 6, 1)
+	FUI.stepper(b, "Keep Crest Tokens", "CrestKeep", 0, 10000, 10)
+
+	-- PETS
+	b = section("Pets", "Eggs, pets and ramen")
+	FUI.section(b, "Eggs")
+	FUI.toggle(b, "Auto Hatch Eggs", "Hatch")
+	FUI.stepper(b, "Hatch per Go", "HatchBatch", 1, 50, 1)
+	FUI.stepper(b, "Keep Eggs", "EggKeep", 0, 500, 1)
+	FUI.toggle(b, "Auto Hatch Beast Eggs", "Beast")
+	FUI.section(b, "Pets")
+	FUI.toggle(b, "Auto Equip Best Pet", "EquipPet")
+	FUI.toggle(b, "Auto Fuse Spare Copies", "Fuse")
+	FUI.toggle(b, "Auto Sell Extra Pets", "SellPets")
+	FUI.stepper(b, "Keep Copies per Species", "KeepPets", 1, 10, 1)
+	FUI.toggle(b, "Protect Shiny Pets", "KeepShiny")
+	FUI.section(b, "Ramen")
+	FUI.choice(b, "Meal", "Meal", mealOptions())
+	FUI.toggle(b, "Auto Cook", "Cook")
+	FUI.stepper(b, "Keep Cooked", "MealKeep", 1, 20, 1)
+	FUI.toggle(b, "Auto Eat", "Eat", "Eats when no meal buff is running.")
+
+	-- GUILD
+	b = section("Guild", "Guild rewards, guild shop and tavern")
+	FUI.section(b, "Guild")
+	FUI.toggle(b, "Auto Join a Guild", "JoinGuild", "Joins your preferred guild, or the first open one.")
+	FUI.input(b, "Preferred Guild ID", "GuildId", "guild id")
+	FUI.toggle(b, "Daily Check-in + Donation", "GuildDaily")
+	FUI.choice(b, "Daily Donation", "Donate", {0, 1000, 10000, 100000})
+	FUI.toggle(b, "Auto Claim Guild Rewards", "GuildClaims", "Quests, milestones, the chest and boss loot.")
+	FUI.toggle(b, "Auto Guild Shop", "GuildShop")
+	FUI.input(b, "Guild Shop Items", "GuildShopItems", "item ids, comma separated")
+	FUI.stepper(b, "Keep Guild Tokens", "TokenKeep", 0, 10000, 10)
+	FUI.section(b, "Tavern")
+	FUI.toggle(b, "Auto Tavern Quests", "Tavern", "Sends eligible parties and collects them when they're back.")
+	FUI.stepper(b, "Longest Quest (hours)", "TavernMax", 1, 48, 1)
+	FUI.toggle(b, "Keep My Team Home", "ProtectTeam")
+
+	-- REWARDS
+	b = section("Rewards", "Claims, loot bags, codes and shops")
+	FUI.section(b, "Claims")
+	FUI.toggle(b, "Auto Claim Rewards", "Claims", "Daily, missions, milestones, index, offline, bonus and group rewards.")
+	FUI.toggle(b, "Auto Open Loot Bags", "LootBags")
+	FUI.toggle(b, "Auto Claim Gifts", "Gifts")
+	FUI.toggle(b, "Finish the Tutorial", "Tutorial")
+	FUI.input(b, "Codes", "Codes", "code1, code2", nil, nil, function(t) if t ~= "" then notify("Codes", "Redeeming…") end end)
+	FUI.section(b, "Shops")
+	FUI.toggle(b, "Auto Arena Shop", "ArenaShop")
+	FUI.input(b, "Arena Shop Items", "ArenaShopItems", "item ids, comma separated")
+	FUI.section(b, "Session")
+	local sesLabel = FUI.note(b, "…")
+
+	----------------------------------------------------------------- live panel (draggable, outside the window)
+	local panel = create("Frame", {
+		Name = "LivePanel", Position = UDim2.new(0, 14, 0.5, -60), Size = UDim2.fromOffset(262, 0), AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = THEME.Dark, BackgroundTransparency = 0.22, BorderSizePixel = 0, Active = true, ZIndex = 60, Visible = S.Panel, Parent = gui,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(0, 14) }),
+		create("UIPadding", { PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }),
+	})
+	create("UIGradient", { Color = ColorSequence.new(THEME.Mid, THEME.Dark), Rotation = 90, Parent = panel })
+	local pStroke = create("UIStroke", { Color = state.Accent, Thickness = 1.5, Transparency = 0.35, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = panel })
+	onAccent(function(c) pStroke.Color = c end)
+	local pl = label(panel, "", 12, {
+		Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, RichText = true, TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top, LineHeight = 1.15, ZIndex = 61,
+	})
+	FEAT.setPanel = function(v) panel.Visible = v end
+	do
+		local dragging, startInput, startPos
+		connect(panel.InputBegan, function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+				dragging, startInput, startPos = true, input.Position, panel.Position
+				input.Changed:Connect(function() if input.UserInputState == Enum.UserInputState.End then dragging = false end end)
+			end
+		end)
+		connect(UserInputService.InputChanged, function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+				local d = input.Position - startInput
+				panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end)
+	end
+	local MODE_NAME = { infinite = "Infinite", story = "Story", raid = "Raid", gboss = "Guild boss", erush = "Elemental rush", duel = "Duel", rush = "Boss rush", dg = "Dungeon", arena = "Arena", wb = "World boss", sb = "Secret boss", secret = "Secret boss" }
+	local function fmt(n) n = tonumber(n) or 0 if n >= 1e6 then return string.format("%.1fM", n / 1e6) elseif n >= 1e3 then return string.format("%.1fK", n / 1e3) end return tostring(math.floor(n)) end
+	task.spawn(function()
+		while FEAT.alive do
+			pcall(function()
+				if SES.gems0 == nil and D.gems then SES.gems0 = D.gems end
+				local hex = "#" .. state.Accent:ToHex()
+				local st = B.st or {}
+				local wave = st.wave or st.w or st.stage
+				local free = tonumber(M(GM.Defs, "FreeLeft", D, now())) or 0
+				local lines = {
+					string.format("<b>%s</b>%s · %s", MODE_NAME[B.mode] or B.mode, wave and (" · wave " .. tostring(wave)) or "", math.floor(os.clock() - B.since) .. "s"),
+					"Power " .. fmt(power()) .. " · team " .. #(D.team or {}) .. " · heroes " .. #owned(),
+					string.format("Gems %s (%s%s)", fmt(D.gems), (D.gems or 0) >= (SES.gems0 or 0) and "+" or "-", fmt(math.abs((D.gems or 0) - (SES.gems0 or 0)))),
+					string.format("Spent %s · summons %d · revives %d", fmt(SES.spent), SES.summons, SES.revives),
+					string.format("Eggs %d · bags %d · free summon %s", tonumber(D.petEggs) or 0, (tonumber(D.lootBags) or 0) + (tonumber(D.wbBags) or 0), free > 0 and "ready" or "used"),
+				}
+				if os.clock() < SES.restUntil then lines[#lines + 1] = "Resting " .. math.ceil(SES.restUntil - os.clock()) .. "s after losses" end
+				for i = 1, math.min(3, #SES.log) do lines[#lines + 1] = "<font transparency=\"0.35\">" .. SES.log[i] .. "</font>" end
+				pl.Text = string.format("<b><font color=\"%s\">TheRichHUB</font></b>%s\n", hex, FEAT.paused and "  · <b>paused</b>" or "") .. table.concat(lines, "\n")
+				luckLabel(string.format("Free summon: %s · this session: %d summons, %s gems spent", free > 0 and "ready" or "used", SES.summons, fmt(SES.spent)))
+				local q = {} for n, v in pairs(B.last) do q[#q + 1] = "<b>" .. n .. "</b>  " .. tostring(v) end
+				sesLabel((#SES.log > 0 and table.concat(SES.log, "\n") or "Nothing done yet.") .. (#q > 0 and ("\n\n" .. table.concat(q, "\n")) or ""))
+			end)
+			task.wait(1)
+		end
+	end)
+
+	-- F6 pauses every auto feature
+	conn(UserInputService.InputBegan, function(i, gp)
+		if gp then return end
+		if i.KeyCode == Enum.KeyCode.F6 then
+			FEAT.paused = not FEAT.paused
+			notify("TheRichHUB", FEAT.paused and "Paused · F6 to resume" or "Resumed")
+		end
+	end)
+	notify("TheRichHUB", "Features loaded · " .. CONFIG.ToggleKey.Name .. " = menu · F6 = pause")
+end
+
+local function buildFeatures()
+	local sf = newSettingsPage("FEATURES", "Features", "Auto farm tools for Anime Pixel Legends. Every setting is saved automatically. F6 pauses everything.")
+	if not FEAT.isGame then
+		FUI.note(sf, "These features only work in <b>Anime Pixel Legends</b>. The Info and Misc tabs work in any game.", -10)
+		return
+	end
+	local _, loading = FUI.note(sf, "Loading game data…", -10)
+	task.spawn(function()
+		local okb, err = pcall(buildFeaturesBody, sf)
+		if loading.Parent then loading:Destroy() end
+		if not okb then
+			warn("[TheRichHUB] Features failed to load: " .. tostring(err))
+			FUI.note(sf, "Features failed to load: " .. tostring(err), -10)
+		end
+	end)
+end
+
+-- ---------- TAB KOSONG (tab tetap ada, fitur dihapus) ----------
+local fullbrightOriginal -- dipakai closeUI (tetap dipertahankan)
+local fpsLabel -- dipakai FPS counter (nil = tidak ada label FPS)
+
+safeBuild("Info", buildHome)
+safeBuild("Features", buildFeatures)
+safeBuild("Misc", buildMisc)
+
+-- FPS counter
+do
+	local frames, last = 0, os.clock()
+	connect(RunService.RenderStepped, function()
+		frames += 1
+		local now = os.clock()
+		if now - last >= 0.5 then
+			local fpsText = tostring(math.round(frames / (now - last)))
+			if fpsLabel then fpsLabel.Text = fpsText end
+			if hud.value then hud.value.Text = fpsText end
+			frames, last = 0, now
+		end
+	end)
+end
+
+-- ============================================================
+-- 10. SIDEBAR + PINDAH HALAMAN (TweenService)
+-- ============================================================
+local navItems = {}
+
+local function paintNav(item)
+	local active = item.name == state.CurrentPage
+	tween(item.button, 0.25, active
+		and { BackgroundColor3 = state.Accent, BackgroundTransparency = 0.6 }
+		or { BackgroundColor3 = THEME.NavIdle, BackgroundTransparency = item.hover and 0.55 or 0.8 })
+	tween(item.stroke, 0.25, { Color = active and state.Accent or Color3.new(1, 1, 1), Transparency = active and 0.45 or 0.92 })
+	tween(item.tile, 0.25, { BackgroundColor3 = active and state.Accent or THEME.NavIdle })
+	tween(item.tileText, 0.25, { TextColor3 = active and Color3.new(1, 1, 1) or THEME.SubText })
+	tween(item.indicator, 0.25, { BackgroundTransparency = active and 0 or 1 })
+	tween(item.text, 0.25, { TextColor3 = active and Color3.new(1, 1, 1) or (item.hover and THEME.Text or THEME.SubText) })
+end
+
+local switchToken = 0
+local function switchPage(name)
+	if name == state.CurrentPage or not pages[name] then return end
+	switchToken += 1
+	local token = switchToken
+	local oldPage, newPage_ = pages[state.CurrentPage], pages[name]
+	local dir = table.find(pageOrder, name) > table.find(pageOrder, state.CurrentPage) and 1 or -1
+	state.CurrentPage = name
+
+	tween(oldPage, 0.15, { Position = UDim2.fromOffset(-24 * dir, 0) })
+	task.delay(0.15, function()
+		if token ~= switchToken then return end
+		oldPage.Visible = false
+		oldPage.Position = UDim2.new()
+		newPage_.Position = UDim2.fromOffset(28 * dir, 0)
+		newPage_.Visible = true
+		tween(newPage_, 0.3, { Position = UDim2.fromOffset(0, 0) })
+	end)
+	for _, item in navItems do paintNav(item) end
+end
+
+local function buildSidebar()
+	local sidebar = create("Frame", { Name = "Sidebar", Position = UDim2.fromOffset(16, 72), Size = UDim2.fromOffset(190, 452), Parent = main })
+	glass(sidebar, 0.55, 18, 0.82)
+	create("UIPadding", { PaddingTop = UDim.new(0, 12), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), Parent = sidebar })
+	create("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder, Parent = sidebar })
+
+	for i, nav in CONFIG.Nav do
+		local b = create("TextButton", {
+			Name = nav.Name, LayoutOrder = i, Text = "", AutoButtonColor = false,
+			Size = UDim2.new(1, 0, 0, 62), BackgroundColor3 = THEME.NavIdle, BackgroundTransparency = 0.8, Parent = sidebar,
+		}, { create("UICorner", { CornerRadius = UDim.new(0, 12) }) })
+		local stroke = create("UIStroke", { Color = Color3.new(1, 1, 1), Transparency = 0.92, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = b })
+		local indicator = create("Frame", {
+			Size = UDim2.fromOffset(4, 28), Position = UDim2.fromOffset(4, 17), BackgroundColor3 = state.Accent,
+			BackgroundTransparency = 1, BorderSizePixel = 0, Parent = b,
+		}, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+		onAccent(function(c) indicator.BackgroundColor3 = c end)
+		local tile = create("Frame", {
+			Size = UDim2.fromOffset(42, 42), Position = UDim2.fromOffset(14, 10), BackgroundColor3 = THEME.NavIdle, BorderSizePixel = 0, Parent = b,
+		}, { create("UICorner", { CornerRadius = UDim.new(0, 12) }) })
+		local tileText = label(tile, nav.Icon, 17, {
+			Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = THEME.FontBold, TextColor3 = THEME.SubText,
+		})
+		local text = label(b, nav.Label or nav.Name, 15, {
+			Position = UDim2.fromOffset(64, 9), Size = UDim2.new(1, -70, 0, 24), Font = THEME.FontBold, TextColor3 = THEME.SubText, AutoLocalize = false,
+		})
+		label(b, nav.Sub or "", 12, {
+			Position = UDim2.fromOffset(64, 35), Size = UDim2.new(1, -70, 0, 20), TextColor3 = THEME.SubText, TextTransparency = 0.2,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		})
+
+		local item = { name = nav.Name, button = b, stroke = stroke, tile = tile, tileText = tileText, indicator = indicator, text = text, hover = false }
+		navItems[nav.Name] = item
+		addPress(b)
+		connect(b.MouseEnter, function() item.hover = true; paintNav(item) end)
+		connect(b.MouseLeave, function() item.hover = false; paintNav(item) end)
+		connect(b.MouseButton1Click, function() switchPage(nav.Name) end)
+	end
+	onAccent(function()
+		for _, item in navItems do paintNav(item) end
+	end)
+
+	-- kartu status (FPS live) mengisi ruang kosong sidebar
+	do
+		local st = create("Frame", {
+			Name = "StatusCard", Position = UDim2.fromOffset(26, 298), Size = UDim2.fromOffset(170, 120),
+			BackgroundColor3 = state.Accent, BackgroundTransparency = 0.82, BorderSizePixel = 0, Parent = main,
+		}, { create("UICorner", { CornerRadius = UDim.new(0, 16) }) })
+		local stStroke = create("UIStroke", { Color = state.Accent, Thickness = 1.5, Transparency = 0.45, ApplyStrokeMode = Enum.ApplyStrokeMode.Border, Parent = st })
+		local stGrad = create("UIGradient", { Rotation = 90, Transparency = NumberSequence.new(0, 0.55), Parent = st })
+		onAccent(function(c) st.BackgroundColor3 = c; stStroke.Color = c end)
+		label(st, CONFIG.Name, 15, { Position = UDim2.fromOffset(14, 8), Size = UDim2.new(1, -28, 0, 22), Font = THEME.FontBold, TextTruncate = Enum.TextTruncate.AtEnd })
+		create("Frame", { Position = UDim2.fromOffset(14, 34), Size = UDim2.new(1, -28, 0, 1), BackgroundColor3 = Color3.new(1, 1, 1), BackgroundTransparency = 0.85, BorderSizePixel = 0, Parent = st })
+		fpsLabel = label(st, "--", 28, { Position = UDim2.fromOffset(14, 40), Size = UDim2.new(0.5, -10, 0, 38), Font = THEME.FontBold })
+		onAccent(function(c) fpsLabel.TextColor3 = c:Lerp(Color3.new(1, 1, 1), 0.35) end)
+		label(st, "FPS", 12, { Position = UDim2.new(0.5, -2, 0, 40), Size = UDim2.new(0.5, -16, 0, 38), TextColor3 = THEME.SubText })
+		local pill = create("Frame", {
+			Position = UDim2.fromOffset(14, 84), Size = UDim2.fromOffset(104, 28), BackgroundColor3 = THEME.Dark, BackgroundTransparency = 0.35, BorderSizePixel = 0, Parent = st,
+		}, {
+			create("UICorner", { CornerRadius = UDim.new(1, 0) }),
+			create("UIStroke", { Color = Color3.fromRGB(80, 230, 130), Thickness = 1, Transparency = 0.55 }),
+		})
+		create("Frame", { Size = UDim2.fromOffset(8, 8), Position = UDim2.fromOffset(12, 10), BackgroundColor3 = Color3.fromRGB(80, 230, 130), BorderSizePixel = 0, Parent = pill }, { create("UICorner", { CornerRadius = UDim.new(1, 0) }) })
+		label(pill, "Online", 12, { Position = UDim2.fromOffset(28, 0), Size = UDim2.new(1, -34, 1, 0), Font = THEME.FontBold, TextColor3 = Color3.fromRGB(150, 245, 185) })
+	end
+
+	-- hint tombol toggle
+	label(main, CONFIG.ToggleKey.Name .. "  to open / close", 11, {
+		Position = UDim2.fromOffset(28, 426), Size = UDim2.fromOffset(170, 20), TextColor3 = THEME.SubText,
+		TextXAlignment = Enum.TextXAlignment.Center,
+	})
+
+	-- kartu profil di dasar sidebar
+	local card = create("Frame", { Name = "ProfileFooter", Position = UDim2.fromOffset(26, 452), Size = UDim2.fromOffset(170, 60), Parent = main })
+	glass(card, 0.5, 14, 0.7)
+	local av = create("ImageLabel", {
+		Size = UDim2.fromOffset(40, 40), Position = UDim2.fromOffset(10, 10), BackgroundColor3 = THEME.Dark,
+		Image = "rbxthumb://type=AvatarHeadShot&id=" .. player.UserId .. "&w=150&h=150", Parent = card,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(1, 0) }),
+	})
+	local avStroke = create("UIStroke", { Color = state.Accent, Thickness = 2, Parent = av })
+	onAccent(function(c) avStroke.Color = c end)
+	create("Frame", {
+		Size = UDim2.fromOffset(10, 10), Position = UDim2.fromOffset(40, 40), BackgroundColor3 = Color3.fromRGB(80, 230, 130),
+		BorderSizePixel = 0, Parent = card,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(1, 0) }),
+		create("UIStroke", { Color = THEME.Dark, Thickness = 2 }),
+	})
+	label(card, player.DisplayName, 14, {
+		Position = UDim2.fromOffset(58, 11), Size = UDim2.new(1, -64, 0, 18), Font = THEME.FontBold,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+	label(card, "@" .. player.Name, 12, {
+		Position = UDim2.fromOffset(58, 30), Size = UDim2.new(1, -64, 0, 16), TextColor3 = THEME.SubText,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	})
+end
+safeBuild("Sidebar", buildSidebar)
+
+if pages[state.CurrentPage] then pages[state.CurrentPage].Visible = true end
+
+-- ============================================================
+-- 11. MINIMIZE / CLOSE / REOPEN
+-- ============================================================
+local reopen = create("TextButton", {
+	Name = "Reopen", Text = "", AutoButtonColor = false,
+	AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 16), Size = UDim2.fromOffset(160, 40), Visible = false, Parent = gui,
+})
+glass(reopen, 0.35, 20, 0.7)
+label(reopen, "Open " .. CONFIG.Name, 14, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = THEME.FontBold })
+local reopenScale = create("UIScale", { Scale = 0, Parent = reopen })
+
+local function setOpen(open)
+	if state.Open == open then return end
+	state.Open = open
+	if open then
+		tween(reopenScale, 0.2, { Scale = 0 })
+		task.delay(0.2, function() if state.Open then reopen.Visible = false end end)
+		backdrop.Visible = true
+		main.Visible = true
+		mainScale.Scale = fitScale() * 0.9
+		main.Position = restPos + UDim2.fromOffset(0, 24)
+		tween(mainScale, 0.4, { Scale = fitScale() }, Enum.EasingStyle.Back)
+		tween(main, 0.4, { Position = restPos })
+		tween(backdrop, 0.45, { BackgroundTransparency = CONFIG.BackdropTransparency })
+		tween(blur, 0.45, { Size = state.BlurEnabled and CONFIG.BlurSize or 0 })
+	else
+		tween(mainScale, 0.3, { Scale = fitScale() * 0.88 })
+		tween(main, 0.3, { Position = restPos + UDim2.fromOffset(0, 24) })
+		tween(backdrop, 0.35, { BackgroundTransparency = 1 })
+		tween(blur, 0.35, { Size = 0 })
+		task.delay(0.35, function()
+			if state.Open then return end
+			main.Visible = false
+			backdrop.Visible = false
+			reopen.Visible = true
+			reopenScale.Scale = 0
+			tween(reopenScale, 0.35, { Scale = 1 }, Enum.EasingStyle.Back)
+		end)
+	end
+end
+
+local function destroyAll()
+	FEAT.alive = false
+	for _, f in FEAT.cleanups do pcall(f) end
+	pcall(FEAT.saveNow)
+	if fullbrightOriginal then
+		Lighting.Brightness, Lighting.Ambient, Lighting.OutdoorAmbient = table.unpack(fullbrightOriginal)
+	end
+	for _, c in connections do c:Disconnect() end
+	pcall(function() blur:Destroy() end)
+	pcall(function() gui:Destroy() end)
+end
+
+local function closeUI()
+	tween(mainScale, 0.3, { Scale = fitScale() * 0.88 })
+	tween(main, 0.3, { Position = restPos + UDim2.fromOffset(0, 24) })
+	tween(backdrop, 0.3, { BackgroundTransparency = 1 })
+	tween(blur, 0.3, { Size = 0 })
+	task.wait(0.35)
+	destroyAll()
+end
+
+-- ---------- Dialog konfirmasi close (English) ----------
+local confirm = create("TextButton", {
+	Name = "ConfirmClose", Text = "", AutoButtonColor = false, Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = Color3.new(0, 0, 0), BackgroundTransparency = 1, Visible = false, ZIndex = 50, Parent = gui,
+})
+local dlg = create("Frame", {
+	AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(400, 196), Parent = confirm,
+})
+glass(dlg, 0.2, 18, 0.7)
+local dlgScale = create("UIScale", { Scale = 1, Parent = dlg })
+local DANGER = Color3.fromRGB(255, 84, 96)
+create("Frame", {
+	Size = UDim2.fromOffset(40, 40), Position = UDim2.fromOffset(24, 24), BackgroundColor3 = DANGER, BackgroundTransparency = 0.78,
+	BorderSizePixel = 0, Parent = dlg,
+}, {
+	create("UICorner", { CornerRadius = UDim.new(1, 0) }),
+	create("UIStroke", { Color = DANGER, Thickness = 1.5, Transparency = 0.2 }),
+	label(nil, "!", 22, { Size = UDim2.fromScale(1, 1), TextXAlignment = Enum.TextXAlignment.Center, Font = THEME.FontBold, TextColor3 = DANGER }),
+})
+label(dlg, "Close " .. CONFIG.Name .. "?", 20, { Position = UDim2.fromOffset(78, 24), Size = UDim2.new(1, -100, 0, 26), Font = THEME.FontBold })
+label(dlg, "This will remove the interface and stop all running features. You will need to run the script again to reopen it.", 14, {
+	Position = UDim2.fromOffset(78, 54), Size = UDim2.new(1, -102, 0, 64), TextColor3 = THEME.SubText,
+	TextWrapped = true, TextYAlignment = Enum.TextYAlignment.Top,
+})
+
+local function dlgButton(text, xScale, xOff, fill, fillT, textColor)
+	local b = create("TextButton", {
+		Text = text, TextSize = 15, Font = THEME.FontBold, TextColor3 = textColor, AutoButtonColor = false,
+		Size = UDim2.new(0.5, -17, 0, 40), Position = UDim2.new(xScale, xOff, 1, -62),
+		BackgroundColor3 = fill, BackgroundTransparency = fillT, Parent = dlg,
+	}, {
+		create("UICorner", { CornerRadius = UDim.new(0, 11) }),
+		create("UIStroke", { Color = Color3.new(1, 1, 1), Transparency = 0.88, Thickness = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }),
+	})
+	addPress(b)
+	connect(b.MouseEnter, function() tween(b, 0.15, { BackgroundTransparency = math.max(0, fillT - 0.15) }) end)
+	connect(b.MouseLeave, function() tween(b, 0.15, { BackgroundTransparency = fillT }) end)
+	return b
+end
+local cancelBtn = dlgButton("Cancel", 0, 24, THEME.NavIdle, 0.45, THEME.Text)
+local confirmBtn = dlgButton("Close", 0.5, 7, DANGER, 0.1, Color3.new(1, 1, 1))
+
+local function dlgBase() return math.clamp(gui.AbsoluteSize.Y / 450, 0.7, 1.15) end
+local function showConfirm()
+	confirm.Visible = true
+	confirm.BackgroundTransparency = 1
+	dlgScale.Scale = dlgBase() * 0.9
+	tween(confirm, 0.2, { BackgroundTransparency = 0.45 })
+	tween(dlgScale, 0.3, { Scale = dlgBase() }, Enum.EasingStyle.Back)
+end
+local function hideConfirm()
+	tween(confirm, 0.15, { BackgroundTransparency = 1 })
+	tween(dlgScale, 0.15, { Scale = dlgBase() * 0.9 })
+	task.delay(0.15, function() confirm.Visible = false end)
+end
+connect(cancelBtn.MouseButton1Click, hideConfirm)
+connect(confirmBtn.MouseButton1Click, function()
+	confirm.Visible = false
+	task.spawn(closeUI)
+end)
+connect(confirm.MouseButton1Click, hideConfirm)
+
+connect(minimizeBtn.MouseButton1Click, function() setOpen(false) end)
+connect(closeBtn.MouseButton1Click, showConfirm)
+connect(reopen.MouseButton1Click, function() setOpen(true) end)
+addPress(reopen)
+connect(UserInputService.InputBegan, function(input, processed)
+	if processed then return end
+	if input.KeyCode == CONFIG.ToggleKey then setOpen(not state.Open) end
+end)
+
+-- Animasi masuk awal
+mainScale.Scale = fitScale() * 0.9
+main.Position = restPos + UDim2.fromOffset(0, 30)
+backdrop.BackgroundTransparency = 1
+tween(mainScale, 0.6, { Scale = fitScale() }, Enum.EasingStyle.Back)
+tween(main, 0.6, { Position = restPos })
+tween(backdrop, 0.6, { BackgroundTransparency = CONFIG.BackdropTransparency })
+tween(blur, 0.6, { Size = CONFIG.BlurSize })
+
+env.__TheRichStop = destroyAll
+if #failedTabs > 0 then warn("[TheRichHUB] Parts failed: " .. table.concat(failedTabs, ", ")) end
+
+end, function(m)
+	if debug and debug.traceback then return debug.traceback(tostring(m), 2) end
+	return tostring(m)
+end)
+if not __ok then
+	warn("[TheRichHUB] FAILED TO LOAD: " .. tostring(__err))
+	pcall(print, "[TheRichHUB] FAILED TO LOAD: " .. tostring(__err))
+end
